@@ -55,7 +55,8 @@ export class GmailPanel {
     effect(() => {
       const active = this.active(), visible = this.visible(), foreground = this.foreground(), visit = this.visit();
       const identity = this.gmail.previewIdentity(), context = JSON.stringify([this.gmail.store.generation(), this.gmail.clientId(), this.gmail.preferences().accountId, visit]);
-      const loaded = !this.gmail.busy() && !this.gmail.error() && !this.gmail.showingPrevious() && (this.gmail.updatedAt() > 0 || this.gmail.messages().length > 0);
+      const loaded = !this.gmail.busy() && !this.notifications.checking() && !this.gmail.error()
+        && !this.gmail.showingPrevious() && (this.gmail.updatedAt() > 0 || this.gmail.messages().length > 0);
       untracked(() => {
         if (!active) {this.viewedVisit = ''; this.refreshedVisit = ''; this.viewedNewThreadIds.set(new Set()); return;}
         if (!visible || !foreground) return;

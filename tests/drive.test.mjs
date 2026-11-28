@@ -10,6 +10,8 @@ import {DriveEngine} from '../src/app/drive-engine.ts';
 import {GoogleHttpError} from '../src/app/google-api.ts';
 import {GOOGLE_SESSION_KEY, GoogleSessionBridge} from '../src/app/google-session.ts';
 import {CalendarSyncCoordinator} from '../src/app/calendar-sync.ts';
+import {documentFromUrl, documentsForTask, setTaskDocuments} from '../src/app/document-data.ts';
+import {applyDocumentRetirements} from '../src/app/document-retirements.ts';
 
 const task = {id: 'task', title: '原始內容', description: '', projectId: '', categoryId: '', status: 'todo', priority: 'medium', startDate: '', startTime: '', dueDate: '', dueTime: '', subtasks: []};
 const workspace = {...emptyWorkspace('workspace', '研究'), tasks: [task]};
@@ -614,8 +616,26 @@ test('新版雲端摘要可辨識格式且維持索引上限，舊檔原校驗�
   assert.deepEqual(readDriveFile(metadata(document)).cloud, document.cloud); assert.deepEqual(await readDriveDocument(document), document);
   const corrupted = structuredClone(document); corrupted.preferences.accent = '#3264ad'; corrupted.cloud.fileHash = await checksum(readBackup(corrupted));
   await assert.rejects(readDriveDocument(corrupted), /校驗/);
-  const unknown = metadata(document); unknown.appProperties.syncHash = 'v11:' + document.cloud.syncHash;
+  const unknown = metadata(document); unknown.appProperties.syncHash = 'v12:' + document.cloud.syncHash;
   assert.throws(() => readDriveFile(unknown));
+});
+
+test('接續有分歧的 Drive 集合時選用舊版本，仍保留另一分支的文件移除標記', async () => {
+  const source = documentFromUrl('google-drive', 'https://drive.google.com/file/d/retired/view', '歷史來源');
+  const original = setTaskDocuments(workspace, task.id, [source]);
+  const removed = setTaskDocuments(original, task.id, []);
+  const compacted = applyDocumentRetirements(removed, [{id: source.id, linkIds: [original.documentLinks[0].id]}]);
+  const wrap = board => createBackup({...state, workspaces: [board]}, 'full');
+  const dataset = crypto.randomUUID(), retired = await createDriveDocument(wrap(compacted), dataset, [], 'sync');
+  const stale = await createDriveDocument(wrap(original), dataset, [], 'sync');
+  const f = fixture(new Map([['branch_retired', retired], ['branch_stale', stale]]));
+  const heads = await f.api.list(), chosen = heads.find(file => file.id === 'branch_stale');
+  await f.engine.join(chosen, f.revision(), heads.map(file => file.cloud.versionId));
+  assert.equal(f.local().formatVersion, 11);
+  assert.deepEqual(documentsForTask(f.local().data.workspaces[0], task.id), []);
+  assert.deepEqual(f.local().data.workspaces[0].documentRetirements, compacted.documentRetirements);
+  const [head] = versionGraph(await f.api.list()).heads;
+  assert.equal(head.cloud.formatVersion, 11); assert.equal(head.cloud.parents.length, 2);
 });
 
 test('舊雲端字級仍接受原始校驗，新版摘要與重新保存排除字級', async () => {

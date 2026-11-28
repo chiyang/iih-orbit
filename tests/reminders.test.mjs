@@ -115,8 +115,8 @@ test('本週邊界沿用本機日曆週，跨夏令時間仍在週日午夜結�
   } finally {if (previous === undefined) delete process.env.TZ; else process.env.TZ = previous;}
 });
 
-test('本週清單包含跨週 Google 活動與截止任務，Google 專用結束邊界不多算一天', () => {
-  const now = new Date(2026, 9, 7, 12);
+test('本週清單包含尚未結束的跨週 Google 活動及待完成的截止任務', () => {
+  const weekStart = new Date(2026, 9, 4);
   const state = workspace([
     {...task, id: 'ongoing', startDate: '2026-09-30', dueDate: '2026-10-12'},
     {...task, id: 'deadline', dueDate: '2026-10-04', dueTime: '00:00'},
@@ -129,12 +129,16 @@ test('本週清單包含跨週 Google 活動與截止任務，Google 專用結�
   const allDay = google('all-day', {date: '2026-10-03'}, {date: '2026-10-05'});
   const previous = google('previous', {date: '2026-10-03'}, {date: '2026-10-04'});
   const items = reminderItems(state, 'generation', [timed, midnight, point, allDay, previous, allDay]);
-  const weekly = itemsForReminderTab(items, 'this-week', now, 3, state);
+  const weekly = itemsForReminderTab(items, 'this-week', weekStart, 3, state);
   assert.deepEqual(weekly.map(item => item.task.id), ['ongoing', allDay.task.id, timed.task.id, point.task.id, 'deadline', 'start-only']);
   // An Orbit status with the same ID must not classify external events as completed.
   const collision = {...state, statuses: [...COLUMNS, {id: 'external', kind: 'done'}]};
-  assert.equal(itemsForReminderTab(items, 'this-week', now, 3, collision).filter(item => item.external).length, 3);
-  assert.deepEqual(startPopupCandidates(items, now, DEFAULT_REMINDERS), []);
+  assert.equal(itemsForReminderTab(items, 'this-week', weekStart, 3, collision).filter(item => item.external).length, 3);
+  const weeklyIds = now => itemsForReminderTab(items, 'this-week', now, 3, state).map(item => item.task.id);
+  assert.deepEqual(weeklyIds(new Date(2026, 9, 4, 23, 59, 59, 999)), ['ongoing', allDay.task.id, timed.task.id, 'deadline', 'start-only']);
+  assert.deepEqual(weeklyIds(new Date(2026, 9, 5)), ['ongoing', timed.task.id, 'deadline', 'start-only']);
+  assert.deepEqual(weeklyIds(new Date(2026, 9, 5, 1)), ['ongoing', 'deadline', 'start-only']);
+  assert.deepEqual(startPopupCandidates(items, new Date(2026, 9, 7, 12), DEFAULT_REMINDERS), []);
 });
 
 test('明天及下週開始包含全天 Google 與本機，排除完成封存、只有截止及已開始的跨日項目', () => {

@@ -46,10 +46,35 @@
   @if (metadata.notice()) {<p class="google-status" role="status">{{ metadata.notice() }}</p>}
 </section>
 <section class="google-service" aria-label="無使用的文件來源">
-  <div class="service-heading"><h4>無使用的文件來源</h4><span>{{ cleanable() }} 筆可整理</span></div>
-  <p class="google-note">核對全部工作空間，只整理沒有任何引用的本機來源紀錄。垃圾桶、衝突、復原／重做、草稿與關聯歷史需要的來源保留；雲端原檔不變。</p>
-  @if (cleanupPreview().length) {<details class="source-details"><summary>查看整理範圍與保留原因（{{ cleanupPreview().length }} 項）</summary>@for (item of cleanupPreview().slice(0, 50); track item.workspaceId + item.documentId) {<p>{{ item.name }} · {{ item.workspaceName }}：{{ item.reasons.length ? '保留：' + item.reasons.join('、') : '可安全整理' }}</p>}@if (cleanupPreview().length > 50) {<p>目前顯示前 50 項；整理會重新核對全部項目。</p>}</details>}
-  <button type="button" [disabled]="busy() || !cleanable()" (click)="cleanDocuments()">整理可安全移除的來源</button>
+  <div class="service-heading"><h4>無使用的文件來源</h4><span>{{ retirable() }} 筆可退役</span></div>
+  <p class="google-note">安全整理只清除完全無引用的來源。退役另外移除來源快照，將已解除的關聯壓縮為移除標記。這些操作只處理 Orbit 的資料。</p>
+  @if (cleanupPreview().length) {
+    <details class="source-details">
+      <summary>查看整理範圍與保留原因（{{ cleanupPreview().length }} 項）</summary>
+      @for (item of cleanupPreview().slice(0, 50); track item.workspaceId + item.documentId) {
+        <p>{{ item.name }} · {{ item.workspaceName }}<br />
+          @if (item.retirementReasons.length) {保留：{{ item.retirementReasons.join('、') }}}
+          @else if (item.linkIds.length) {可退役並壓縮 {{ item.linkIds.length }} 筆紀錄}
+          @else {可退役}
+          @if (!item.reasons.length) { · 可安全整理}
+        </p>
+      }
+      @if (cleanupPreview().length > 50) {<p>目前顯示前 50 項。操作時會重新核對全部項目。</p>}
+    </details>
+  }
+  <div class="google-actions">
+    <button type="button" [disabled]="busy() || !cleanable() || !!retirementReview()" (click)="cleanDocuments()">整理 {{ cleanable() }} 筆無引用來源</button>
+    <button type="button" [disabled]="busy() || !retirable() || !!retirementReview()" (click)="reviewRetirement()">預覽退役與壓縮</button>
+  </div>
+  @if (retirementReview(); as review) {
+    <div class="source-removal" role="group" aria-label="確認文件來源退役">
+      <p>預計退役 {{ review.sources.length }} 筆來源，壓縮 {{ retirementEventCount() }} 筆已解除的關聯。無法從復原按鈕還原這次壓縮。同步此工作空間的其他裝置需要更新 Orbit。</p>
+      <div class="google-actions">
+        <button type="button" [disabled]="busy()" (click)="retireDocuments()">確認退役與壓縮</button>
+        <button type="button" [disabled]="busy()" (click)="retirementReview.set(null)">取消</button>
+      </div>
+    </div>
+  }
   @if (cleanupNotice()) {<p class="google-status" role="status">{{ cleanupNotice() }}</p>}
 </section>
 <app-document-create-recovery />

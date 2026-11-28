@@ -6,6 +6,7 @@ import {GoogleConnections} from './google-connections';
 import {DocumentMetadataService} from './document-metadata-service';
 import {DocumentCreateService} from './document-create-service';
 import {DocumentCreateRecovery} from './document-create-recovery';
+import {documentCleanupCandidates, prepareDocumentRetirement, type DocumentRetirementContext} from './document-source-cleanup';
 
 @Component({
   selector: 'app-drive-browser-settings', imports: [FormsModule, DocumentCreateRecovery], templateUrl: './drive-browser-settings.html',
@@ -17,8 +18,11 @@ export class DriveBrowserSettings implements OnDestroy {
   readonly metadata = inject(DocumentMetadataService);
   readonly creation = inject(DocumentCreateService);
   readonly cleanupNotice = signal('');
-  readonly cleanupPreview = this.creation.store.documentCleanupPreview;
+  readonly cleanupPreview = computed(() => documentCleanupCandidates(...this.creation.store.documentCleanupInputs()));
   readonly cleanable = computed(() => this.cleanupPreview().filter(item => !item.reasons.length).length);
+  readonly retirable = computed(() => this.cleanupPreview().filter(item => !item.retirementReasons.length).length);
+  readonly retirementReview = signal<DocumentRetirementContext | null>(null);
+  readonly retirementEventCount = computed(() => this.retirementReview()?.sources.reduce((total, source) => total + source.linkIds.length, 0) ?? 0);
   readonly configure = output<void>();
   readonly saving = signal(false);
   readonly busy = computed(() => this.connections.busy() || this.saving() || this.creation.busy());
@@ -65,6 +69,21 @@ export class DriveBrowserSettings implements OnDestroy {
     this.saving.set(true); this.cleanupNotice.set('正在重新核對來源引用…');
     try {const result = await this.creation.store.cleanUnusedDocumentSources(); this.cleanupNotice.set(result.ok ? `已整理 ${result.removed} 筆無使用來源。任務、歷史與雲端原檔保留。` : result.message);}
     finally {this.saving.set(false);}
+  }
+  reviewRetirement(): void {
+    if (this.busy()) return;
+    const context = prepareDocumentRetirement(this.cleanupPreview(), this.creation.store.generation());
+    if (context.sources.length) {this.cleanupNotice.set(''); this.retirementReview.set(context);}
+  }
+  async retireDocuments(): Promise<void> {
+    const context = this.retirementReview();
+    if (!context || this.busy()) return;
+    this.saving.set(true); this.cleanupNotice.set('正在重新核對來源與歷史紀錄…');
+    try {
+      const result = await this.creation.store.retireDocumentSources(context);
+      this.cleanupNotice.set(result.ok ? `已退役 ${result.retired} 筆來源，壓縮 ${result.compressed} 筆已解除的關聯。` : result.message);
+      this.retirementReview.set(null);
+    } finally {this.saving.set(false);}
   }
   ngOnDestroy(): void {for (const source of this.started) source.cancelAuthorization();}
 }

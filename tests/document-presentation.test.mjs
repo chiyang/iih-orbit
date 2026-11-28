@@ -5,6 +5,7 @@ import {readBoardState} from '../src/app/board-data.ts';
 import {copyWorkspaces, createBackup, readBackup} from '../src/app/backup-data.ts';
 import {createDriveDocument, readDriveDocument, readDriveFile, syncHash, versionProperties} from '../src/app/drive-data.ts';
 import {mergeDriveBackups} from '../src/app/drive-merge.ts';
+import {applyDocumentRetirements} from '../src/app/document-retirements.ts';
 import {splitWorkspaceRecords, joinWorkspaceRecords, changedWorkspaceRecords} from '../src/app/workspace-records.ts';
 import {mailInformationSource} from '../src/app/mail-information-data.ts';
 import {backup, cloud} from './helpers/backup-cloud.mjs';
@@ -37,6 +38,60 @@ test('移除後重新加入使用空白說明與清單末端，不復用已移�
   assert.equal(note(readded), ''); assert.deepEqual(ids(readded), [second.id, first.id]);
   assert.notEqual(readded.documentDetails.find(item => item.documentId === first.id).linkIds[0], original.documentLinks[0].id);
   assert.equal(original.documentLinks[0].removed, undefined); assert.equal(note(original), '舊用途');
+});
+
+test('退役移除文件快照、已解除的關聯與用途，僅保存來源及移除識別碼', async () => {
+  const original = edit(workspace(), [first, second], {[first.id]: '過期用途'.repeat(100), [second.id]: '保留用途'});
+  const removed = edit(original, [second]), oldLink = original.documentLinks.find(link => link.documentId === first.id);
+  const marker = {id: first.id, linkIds: [oldLink.id]};
+  const compacted = applyDocumentRetirements(removed, [marker]);
+  assert.equal(compacted.version, 9);
+  assert.deepEqual(compacted.documentRetirements, [marker]);
+  assert.deepEqual(compacted.tasks, removed.tasks);
+  assert.deepEqual(compacted.documentSources, [second]);
+  assert.deepEqual(compacted.documentLinks, removed.documentLinks.filter(link => !link.removed));
+  assert.equal(compacted.documentDetails.some(detail => detail.documentId === first.id), false);
+  assert.deepEqual(ids(compacted), [second.id]); assert.equal(note(compacted, second), '保留用途');
+  assert.equal(JSON.stringify(compacted).includes('過期用途'), false);
+  assert.ok(JSON.stringify(compacted).length < JSON.stringify(removed).length);
+  assert.equal(readBoardState({...compacted, documentLinks: [...compacted.documentLinks, oldLink], documentSources: [first, second]}), null);
+  assert.equal(readBoardState({...compacted, documentRetirements: [marker, {id: second.id, linkIds: [oldLink.id]}]}), null);
+  assert.equal(readBoardState({...compacted, version: 8}), null);
+  const value = wrap(compacted), record = {formatVersion: 2, generation: 'test', revision: 'retirement', updatedAt: new Date().toISOString(), state: value.data};
+  assert.equal(value.formatVersion, 11); assert.throws(() => readBackup({...value, formatVersion: 10}), /新版/);
+  assert.deepEqual(joinWorkspaceRecords(splitWorkspaceRecords(record)).state.workspaces[0].documentRetirements, [marker]);
+  const copied = copyWorkspaces([compacted])[0];
+  assert.ok(readBoardState(copied)); assert.deepEqual(documentsForTask(copied, copied.tasks[0].id), [second]);
+  assert.notEqual(copied.documentRetirements[0].linkIds[0], oldLink.id);
+  const f = cloud(), document = await createDriveDocument(value, undefined, [], 'sync'), saved = await f.api.save(document, 'retired_version');
+  assert.equal(saved.cloud.formatVersion, 11); assert.deepEqual(await f.api.read(saved), document);
+  const corrupt = structuredClone(document); corrupt.data.workspaces[0].documentRetirements[0].linkIds = ['different'];
+  await assert.rejects(readDriveDocument(corrupt), /校驗/);
+});
+
+test('離線舊裝置的關聯事件不復活，同一份文件的並行新加入保留用途與順序', () => {
+  const original = edit(workspace(), [first, second], {[first.id]: '舊用途', [second.id]: '保留用途'});
+  const removed = edit(original, [second]), oldLink = original.documentLinks[0];
+  const compacted = applyDocumentRetirements(removed, [{id: first.id, linkIds: [oldLink.id]}]);
+  const stale = edit(original, [first, second], {[first.id]: '離線舊用途'});
+  stale.tasks[1].title = '離線修改的任務';
+  for (const inputs of [[compacted, stale], [stale, compacted]]) {
+    const result = mergeDriveBackups(wrap(original), inputs.map(wrap));
+    assert.deepEqual(result.conflicts, []);
+    const board = result.backup.data.workspaces[0];
+    assert.deepEqual(ids(board), [second.id]);
+    assert.equal(board.tasks[1].title, '離線修改的任務');
+    assert.equal(board.documentSources.some(source => source.id === first.id), false);
+    assert.equal(board.documentLinks.some(link => link.id === oldLink.id), false);
+  }
+  const fresh = edit(removed, [second, first], {[first.id]: '重新加入的用途'});
+  const result = mergeDriveBackups(wrap(original), [compacted, stale, fresh].map(wrap));
+  assert.deepEqual(result.conflicts, []);
+  const board = result.backup.data.workspaces[0];
+  assert.deepEqual(ids(board), [second.id, first.id]);
+  assert.equal(note(board), '重新加入的用途'); assert.equal(note(board, second), '保留用途');
+  assert.equal(board.documentLinks.filter(link => link.documentId === first.id).length, 1);
+  assert.deepEqual(board.documentRetirements, compacted.documentRetirements);
 });
 
 test('不同連結的說明與排序可合併，同一來源在不同任務修改也互不覆蓋', () => {

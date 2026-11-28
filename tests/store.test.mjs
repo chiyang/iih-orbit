@@ -11,6 +11,8 @@ import { DEFAULT_DRIVE } from '../src/app/drive-data.ts';
 import { DEFAULT_APPEARANCE } from '../src/app/appearance-data.ts';
 import { documentFromUrl } from '../src/app/document-data.ts';
 import {mailInformationSource} from '../src/app/mail-information-data.ts';
+import {TaskEditDrafts} from '../src/app/task-edit-drafts.ts';
+import {documentCleanupCandidates, prepareDocumentRetirement} from '../src/app/document-source-cleanup.ts';
 
 const require = createRequire(import.meta.url);
 const { build } = createRequire(require.resolve('@angular/build/package.json'))('esbuild');
@@ -24,6 +26,8 @@ after(() => rm(directory, {recursive: true, force: true}));
 const task = {id: 'task', title: '既有任務', description: '保留內容', categoryId: '', projectId: '', status: 'todo', priority: 'medium', startDate: '', startTime: '', dueDate: '', dueTime: '', subtasks: []};
 const legacy = {version: 2, projectName: '原專案', categories: [], tasks: [task, {...task, id: 'done', status: 'done'}]};
 const migratedTasks = legacy.tasks.map(item => ({...item, projectId: 'project-legacy'}));
+const cleanupPreview = store => documentCleanupCandidates(...store.documentCleanupInputs());
+const retirementReview = store => prepareDocumentRetirement(cleanupPreview(store), store.generation());
 
 test('直接拖放加入保留任務的混合順序與用途，其他任務先加入的來源仍排在末端', async () => {
   storage({'orbit-board-v1': JSON.stringify(legacy)});
@@ -614,6 +618,8 @@ function storage(saved = {}, fail = false) {
   const values = new Map(Object.entries(saved));
   globalThis.sessionStorage = memoryStorage();
   globalThis.localStorage = {
+    get length() {return values.size;},
+    key: index => [...values.keys()][index] ?? null,
     getItem: key => values.get(key) ?? null,
     removeItem: key => values.delete(key),
     setItem: (key, value) => {
@@ -1245,7 +1251,7 @@ test('來源整理只移除真孤立記錄，保留事件、垃圾桶與任務�
   workspace.documentLinks = [{id: 'removed-event', taskId: 'task', documentId: sources[1].id, removed: true}, {id: 'trash-event', taskId: 'done', documentId: sources[2].id}];
   storage({'orbit-workspaces-v1': JSON.stringify(seed)});
   const store = new BoardStore(), tasks = JSON.stringify(store.state().tasks), links = JSON.stringify(store.state().documentLinks);
-  assert.equal(store.documentCleanupPreview().filter(item => !item.reasons.length).length, 1);
+  assert.equal(cleanupPreview(store).filter(item => !item.reasons.length).length, 1);
   const result = await store.cleanUnusedDocumentSources(); assert.equal(result.ok, true); assert.equal(result.removed, 1);
   assert.deepEqual(store.state().documentSources.map(source => source.id), sources.slice(1).map(source => source.id));
   assert.equal(JSON.stringify(store.state().tasks), tasks); assert.equal(JSON.stringify(store.state().documentLinks), links);
@@ -1257,9 +1263,9 @@ test('來源整理保護復原／重做及即時草稿／未完成建立的引�
   const seed = new BoardStore().workspaceState(), file = documentFromUrl('google-drive', 'https://drive.google.com/file/d/protected-orphan/view', '保護來源');
   Object.assign(seed.workspaces[0], {version: 5, documentSources: [file], documentLinks: []}); storage({'orbit-workspaces-v1': JSON.stringify(seed)});
   const store = new BoardStore(), release = store.protectDocumentSources(() => new Set([file.id]));
-  assert.match(store.documentCleanupPreview()[0].reasons.join(), /草稿/); assert.equal((await store.cleanUnusedDocumentSources()).ok, false);
+  assert.match(cleanupPreview(store)[0].reasons.join(), /草稿/); assert.equal((await store.cleanUnusedDocumentSources()).ok, false);
   release(); await store.saveTask({...store.tasks()[0], description: '建立可復原的版本'});
-  assert.match(store.documentCleanupPreview()[0].reasons.join(), /復原/); assert.equal((await store.cleanUnusedDocumentSources()).ok, false);
+  assert.match(cleanupPreview(store)[0].reasons.join(), /復原/); assert.equal((await store.cleanUnusedDocumentSources()).ok, false);
   assert.equal((await store.undo()).ok, true); assert.equal(store.state().documentSources[0].id, file.id);
 });
 
@@ -1269,11 +1275,64 @@ test('來源清理在寫入鎖內重讀，其他分頁剛新增引用時取消�
     Object.assign(seed.workspaces[0], {version: 5, documentSources: [file], documentLinks: []}); storage({'orbit-workspaces-v1': JSON.stringify(seed)}); return file;
   };
   const file = seedOrphan(), first = new BoardStore(), second = new BoardStore();
-  assert.equal(first.documentCleanupPreview()[0].reasons.length, 0); await second.linkDocument('task', file);
+  assert.equal(cleanupPreview(first)[0].reasons.length, 0); await second.linkDocument('task', file);
   assert.equal((await first.cleanUnusedDocumentSources()).ok, false); assert.equal(new BoardStore().documentsForTask('task')[0].id, file.id);
   seedOrphan(); const failed = new BoardStore(), original = JSON.stringify(failed.workspaceState()), write = localStorage.setItem;
   localStorage.setItem = () => {throw new Error('quota');};
   try {assert.equal((await failed.cleanUnusedDocumentSources()).ok, false); assert.equal(JSON.stringify(failed.workspaceState()), original);} finally {localStorage.setItem = write;}
+});
+
+test('文件退役保護垃圾桶與本分頁可恢復關聯，舊分頁無法復活已壓縮關聯', async () => {
+  storage({'orbit-board-v1': JSON.stringify(legacy)});
+  const first = new BoardStore(), file = documentFromUrl('google-drive', 'https://drive.google.com/file/d/retired/view', '研究文件');
+  const trash = documentFromUrl('google-drive', 'https://drive.google.com/file/d/trash/view', '垃圾桶文件');
+  await first.linkDocument('task', file); await first.linkDocument('done', trash); await first.deleteTask('done');
+  const old = first.state().documentLinks.find(link => link.documentId === file.id);
+  await first.saveTask(first.tasks()[0], first.taskContext('task'), undefined, [], []);
+  assert.match(cleanupPreview(first).find(item => item.documentId === file.id).retirementReasons.join(), /復原/);
+  assert.equal(retirementReview(first).sources.length, 0);
+  const second = new BoardStore(), tasks = structuredClone(second.state().tasks);
+  assert.match(cleanupPreview(second).find(item => item.documentId === trash.id).retirementReasons.join(), /垃圾桶/);
+  await second.saveProject({id: 'new-project', name: '可獨立復原的專案'});
+  const result = await second.retireDocumentSources(retirementReview(second));
+  assert.deepEqual(result, {ok: true, persisted: true, retired: 1, compressed: 1});
+  assert.deepEqual(second.state().tasks, tasks); assert.deepEqual(second.state().documentRetirements, [{id: file.id, linkIds: [old.id]}]);
+  assert.equal((await second.undo()).ok, true); assert.equal(second.state().documentSources.some(source => source.id === file.id), false);
+  assert.equal(second.state().version, 9);
+  const blocked = await first.undo();
+  assert.equal(blocked.ok, false); assert.match(blocked.message, /壓縮/);
+  assert.deepEqual(new BoardStore().documentsForTask('task'), []);
+  assert.equal((await second.restoreTask('done')).ok, true);
+  assert.deepEqual(second.documentsForTask('done'), [trash]);
+  assert.equal((await second.linkDocument('task', file)).ok, true);
+  assert.notEqual(second.state().documentLinks.find(link => link.documentId === file.id).id, old.id);
+  assert.equal((await second.linkTasks(second.taskContext('task'), second.taskContext('done'))).ok, true);
+  assert.equal(second.state().version, 9); assert.equal((await second.backupForExport('full')).formatVersion, 11);
+});
+
+test('確認退役時重讀其他分頁保存的草稿與引用，寫入失敗時保留原來源和歷史', async () => {
+  storage({'orbit-board-v1': JSON.stringify(legacy)});
+  const file = documentFromUrl('google-drive', 'https://drive.google.com/file/d/retirement-race/view', '確認範圍');
+  const author = new BoardStore();
+  await author.linkDocument('task', file);
+  await author.saveTask(author.tasks()[0], author.taskContext('task'), undefined, [], []);
+  const store = new BoardStore(), peer = new BoardStore(), review = retirementReview(store);
+  assert.equal(review.sources.length, 1);
+  const drafts = new TaskEditDrafts();
+  drafts.save('other-tab', {context: peer.taskContext('task'), task: peer.tasks()[0], documents: [file], descriptions: [],
+    subtaskDraft: '', hasStartTime: false, hasDueTime: false, documentInput: {name: '', url: '', adding: false}});
+  assert.match(cleanupPreview(new BoardStore())[0].retirementReasons.join(), /草稿/);
+  assert.equal((await store.retireDocumentSources(review)).ok, false);
+  drafts.remove('other-tab');
+  const before = structuredClone(store.workspaceState()), write = localStorage.setItem;
+  localStorage.setItem = () => {throw new Error('quota');};
+  try {
+    assert.equal((await store.retireDocumentSources(review)).ok, false);
+    assert.deepEqual(store.workspaceState(), before);
+  } finally {localStorage.setItem = write;}
+  assert.equal((await peer.linkDocument('task', file)).ok, true);
+  assert.equal((await store.retireDocumentSources(review)).ok, false);
+  assert.deepEqual(new BoardStore().documentsForTask('task'), [file]);
 });
 
 test('建立文件的關聯要求成功持久保存，且在寫入鎖內再驗證來源', async () => {

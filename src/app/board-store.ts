@@ -19,8 +19,10 @@ import type { WorkspaceCreationOptions } from './workspace-templates';
 import { unresolvedTaskConflicts } from './task-conflict-data';
 import { DEVICE_NAME_LIMIT, DEVICE_STORAGE_KEY, loadDeviceIdentity } from './device-data';
 import { WorkspaceRecordRepository } from './workspace-records';
-import { descriptionsForTask, documentIdentity, documentsForTask, indexDocumentTasks, indexTaskInformation, mergeDocumentLinks, mergeDocumentSources, reconcileDocumentTasks, setTaskDocuments, taskDocumentIds, taskInformationKey } from './document-data';
-import {documentCleanupCandidates} from './document-source-cleanup';
+import { descriptionsForTask, documentIdentity, documentsForTask, indexDocumentTasks, indexTaskInformation, mergeDocumentLinks, mergeDocumentSources, reconcileDocumentTasks, setTaskDocuments, taskDocumentIds, taskDocumentLinkKey, taskInformationKey } from './document-data';
+import type {DocumentRetirementContext} from './document-source-cleanup';
+import {applyDocumentRetirements, mergeDocumentRetirements} from './document-retirements';
+import {TASK_EDIT_DRAFT_PREFIX, TaskEditDrafts} from './task-edit-drafts';
 import {recordCompletions} from './task-completion-data';
 import {indexRelatedTasks, reconcileTaskLinks, relatedTaskIds, relatedTasksKey, restoreTaskLinks, setRelatedTasks} from './task-links-data';
 
@@ -79,20 +81,42 @@ export class BoardStore implements OnDestroy {
   tasksForDocument(source: DocumentSource, includeTrash = false) {return (this.documentRelations().get(documentIdentity(source)) ?? []).filter(entry => includeTrash || !entry.task.deletedAt);}
   private readonly history = signal<BoardHistoryEntry[]>([]);
   private readonly documentProtections = signal<(() => ReadonlySet<string>)[]>([]);
-  private protectedDocumentIds(): Set<string> {return new Set(this.documentProtections().flatMap(read => [...read()]));}
-  readonly documentCleanupPreview = computed(() => documentCleanupCandidates(this.workspaces(), this.history(), this.protectedDocumentIds()));
+  private readonly documentDraftsRevision = signal(0);
+  private readonly taskDrafts = new TaskEditDrafts();
+  private protectedDocumentIds(workspaces = this.workspaces(), generation = this.generation()): Set<string> {
+    this.documentDraftsRevision();
+    try {return new Set([...this.documentProtections().flatMap(read => [...read()]), ...this.taskDrafts.documentSourceIds(generation)]);}
+    catch {return new Set(workspaces.flatMap(workspace => workspace.documentSources?.map(source => source.id) ?? []));}
+  }
+  documentCleanupInputs(workspaces = this.workspaces(), generation = this.generation()) {
+    return [workspaces, this.history(), this.protectedDocumentIds(workspaces, generation)] as const;
+  }
   protectDocumentSources(read: () => ReadonlySet<string>): () => void {this.documentProtections.update(values => [...values, read]); return () => this.documentProtections.update(values => values.filter(value => value !== read));}
   async cleanUnusedDocumentSources(): Promise<StoreResult & {removed?: number}> {
-    const generation = this.generation(), requested = new Set(this.documentCleanupPreview().filter(item => !item.reasons.length).map(item => JSON.stringify([item.workspaceId, item.documentId])));
+    const generation = this.generation(), inputs = this.documentCleanupInputs();
+    const {documentCleanupCandidates} = await import('./document-source-cleanup');
+    const requested = new Set(documentCleanupCandidates(...inputs).filter(item => !item.reasons.length).map(item => JSON.stringify([item.workspaceId, item.documentId])));
     if (!requested.size) return {ok: false, message: '目前沒有可安全整理的無使用來源。'};
     let removed = 0;
     const result = await this.transact(data => {
-      const allowed = new Set(documentCleanupCandidates(data.state.workspaces, this.history(), this.protectedDocumentIds()).filter(item => !item.reasons.length && requested.has(JSON.stringify([item.workspaceId, item.documentId]))).map(item => JSON.stringify([item.workspaceId, item.documentId])));
+      const allowed = new Set(documentCleanupCandidates(...this.documentCleanupInputs(data.state.workspaces, data.generation)).filter(item => !item.reasons.length && requested.has(JSON.stringify([item.workspaceId, item.documentId]))).map(item => JSON.stringify([item.workspaceId, item.documentId])));
       if (!allowed.size) throw new Error('來源已被使用或保護範圍已更新，請重新查看整理清單。');
       removed = allowed.size;
       return {...data, state: {...data.state, workspaces: data.state.workspaces.map(workspace => ({...workspace, ...(workspace.documentSources ? {documentSources: workspace.documentSources.filter(source => !allowed.has(JSON.stringify([workspace.id, source.id])))} : {})}))}};
     }, {generation, requirePersistence: true, persistenceMessage: '來源整理未能保存，原來源與歷史紀錄保留。'});
     return {...result, removed: result.ok ? removed : 0};
+  }
+  async retireDocumentSources(context: DocumentRetirementContext): Promise<StoreResult & {retired?: number; compressed?: number}> {
+    if (!context.sources.length) return {ok: false, message: '目前沒有可退役的文件來源。'};
+    const {compactDocumentSources, documentCleanupCandidates} = await import('./document-source-cleanup');
+    let retired = 0, compressed = 0;
+    const result = await this.transact(data => {
+      const candidates = documentCleanupCandidates(...this.documentCleanupInputs(data.state.workspaces, data.generation));
+      const compacted = compactDocumentSources(data.state.workspaces, candidates, context);
+      retired = compacted.retired; compressed = compacted.compressed;
+      return {...data, state: {...data.state, workspaces: compacted.workspaces}};
+    }, {generation: context.generation, requirePersistence: true, persistenceMessage: '文件退役與歷史壓縮未能保存，原有資料保留。'});
+    return {...result, retired: result.ok ? retired : 0, compressed: result.ok ? compressed : 0};
   }
   private readonly lastUndo = computed(() => this.history().findLast(entry => !entry.undone && entry.workspaceId === this.currentWorkspace().id && entry.generation === this.generation()));
   private readonly nextRedo = computed(() => this.history().find(entry => entry.undone && entry.workspaceId === this.currentWorkspace().id && entry.generation === this.generation()));
@@ -108,6 +132,7 @@ export class BoardStore implements OnDestroy {
   readonly progress = computed(() => projectProgress(this.tasks(), this.statuses(), 'all', '所有專案', this.projects()).percent);
   private channel?: BroadcastChannel;
   private readonly storageListener = (event: StorageEvent) => {
+    if (event.key === null || event.key.startsWith(TASK_EDIT_DRAFT_PREFIX)) this.documentDraftsRevision.update(value => value + 1);
     if (event.key === DEVICE_STORAGE_KEY || event.key === null) this.device.set(loadDeviceIdentity(this.device()));
     if (event.key === WORKSPACE_STORAGE_KEY || event.key === null) this.refreshFromStorage();
   };
@@ -170,7 +195,7 @@ export class BoardStore implements OnDestroy {
       const current = board.tasks.find(item => item.id === saved.id) ?? null;
       if (current?.deletedAt || saved.deletedAt) throw new Error('這個任務已刪除並移至垃圾桶，請先還原後再編輯。');
       if (JSON.stringify(current) !== JSON.stringify(context.original)) throw new Error('這個任務已在另一個分頁更新或刪除。草稿已保留，請載入最新版本或另存為新任務。');
-      if (selected && context.documentLinks && JSON.stringify(board.documentLinks?.filter(link => link.taskId === saved.id) ?? []) !== JSON.stringify(context.documentLinks)) throw new Error('文件關聯已在另一個分頁更新。草稿已保留，請載入最新版本或另存新任務。');
+      if (selected && context.documentLinks && taskDocumentLinkKey(board.documentLinks, saved.id) !== taskDocumentLinkKey(context.documentLinks, saved.id)) throw new Error('文件關聯已在另一個分頁更新。草稿已保留，請載入最新版本或另存新任務。');
       if (selected && context.informationKey !== undefined && taskInformationKey(board, saved.id) !== context.informationKey) throw new Error('連結用途或順序已在另一個分頁更新。草稿已保留，請載入最新版本或另存新任務。');
       if (relatedIds && context.relatedTasksKey !== undefined && relatedTasksKey(board, saved.id) !== context.relatedTasksKey) throw new Error('相關任務連結已在另一個分頁更新。草稿已保留，請載入最新版本或另存新任務。');
       if (relatedIds?.some(id => unresolvedTaskConflicts(board.taskConflicts).some(conflict => conflict.id === id))) throw new Error('相關任務有同步衝突，請先處理後再連結。');
@@ -237,7 +262,7 @@ export class BoardStore implements OnDestroy {
       const workspace = data.state.workspaces.find(item => item.id === context.workspaceId);
       const task = workspace?.tasks.find(item => item.id === id);
       if (!workspace || !task?.deletedAt || JSON.stringify(task) !== JSON.stringify(context.original)) throw new Error('垃圾桶中的任務已更新、還原或移除，請重新查看後再確認刪除。');
-      if (context.documentLinks && JSON.stringify(workspace.documentLinks?.filter(link => link.taskId === id) ?? []) !== JSON.stringify(context.documentLinks)
+      if (context.documentLinks && taskDocumentLinkKey(workspace.documentLinks, id) !== taskDocumentLinkKey(context.documentLinks, id)
         || context.informationKey !== undefined && taskInformationKey(workspace, id) !== context.informationKey) throw new Error('任務的資訊連結已更新，請重新查看後再確認刪除。');
       if (unresolvedTaskConflicts(workspace.taskConflicts).some(conflict => conflict.id === id)) throw new Error('這個任務有同步衝突，請先在右側欄處理衝突。');
       const changed = {...workspace, tasks: workspace.tasks.filter(item => item.id !== id),
@@ -274,11 +299,14 @@ export class BoardStore implements OnDestroy {
     const result = await this.transact(data => {
       const workspace = data.state.workspaces.find(item => item.id === entry.workspaceId);
       if (!workspace || !sameBoard(readBoardState(workspace)!, redo ? entry.before : entry.after)) throw new Error(`工作區已在其他分頁更新，無法${action}這一步；目前內容保留。`);
-      const target = structuredClone(redo ? entry.after : entry.before);
+      const snapshot = structuredClone(redo ? entry.after : entry.before);
+      const retirements = mergeDocumentRetirements([workspace.documentRetirements ?? [], snapshot.documentRetirements ?? []]);
+      const target = applyDocumentRetirements(snapshot, retirements);
+      if (!sameBoard(snapshot, target)) throw new Error('這一步需要的文件關聯已在其他分頁或裝置壓縮，無法套用。');
       let restored: BoardState = target;
       if (workspace.documentSources) {
         const modern = workspace.version >= 6 || target.version >= 6;
-        restored = {...target, version: workspace.version === 8 || target.version === 8 ? 8 : workspace.version === 7 || target.version === 7 ? 7 : modern ? 6 : 5, documentSources: mergeDocumentSources([workspace.documentSources, target.documentSources ?? []]), documentLinks: mergeDocumentLinks([workspace.documentLinks ?? [], target.documentLinks ?? []]),
+        restored = {...target, version: Math.max(workspace.version, target.version, 5) as BoardState['version'], documentSources: mergeDocumentSources([workspace.documentSources, target.documentSources ?? []]), documentLinks: mergeDocumentLinks([workspace.documentLinks ?? [], target.documentLinks ?? []]),
           ...(modern ? {documentDetails: [...new Map([...(workspace.documentDetails ?? []), ...(target.documentDetails ?? [])].map(item => [item.id, item])).values()], documentOrders: target.documentOrders ?? []} : {})};
         for (const task of target.tasks.filter(task => !task.deletedAt)) restored = setTaskDocuments(restored, task.id, documentsForTask(target, task.id), undefined, modern ? descriptionsForTask(target, task.id) : undefined);
         restored = reconcileDocumentTasks(restored);
@@ -307,7 +335,7 @@ export class BoardStore implements OnDestroy {
       if (!version) throw new Error('選定的任務版本已不存在，請重新查看。');
       if (draft && (!version.task || draft.id !== conflict.id)) throw new Error('草稿不屬於選定的任務版本，原有內容保留。');
       const task = draft ?? (version.task ? structuredClone(version.task) : null);
-      if (task && (!task.title.trim() || task.title.length > 100 || task.description.length > 20000 || task.subtasks.some(item => !item.title.trim() || item.title.length > 200) || !readBoardState({...board, version: 4, documentSources: undefined, documentLinks: undefined, documentDetails: undefined, documentOrders: undefined, completionEvents: undefined, taskLinks: undefined, tasks: [task]}))) throw new Error('請確認名稱、描述、子任務、分類及時程，原有版本尚未變更。');
+      if (task && (!task.title.trim() || task.title.length > 100 || task.description.length > 20000 || task.subtasks.some(item => !item.title.trim() || item.title.length > 200) || !readBoardState({...board, version: 4, documentSources: undefined, documentLinks: undefined, documentDetails: undefined, documentOrders: undefined, documentRetirements: undefined, completionEvents: undefined, taskLinks: undefined, tasks: [task]}))) throw new Error('請確認名稱、描述、子任務、分類及時程，原有版本尚未變更。');
       const tasks = task ? board.tasks.some(value => value.id === task.id) ? board.tasks.map(value => value.id === task.id ? task : value) : [...board.tasks, task] : board.tasks.filter(value => value.id !== conflict.id);
       const changed = {...board, tasks, taskConflicts: board.taskConflicts!.map(value => value.id === conflict.id ? {...value, resolved: key} : value)};
       if (!draft || !version.task) return changed;

@@ -35,7 +35,7 @@ export class GmailNotifications implements OnDestroy {
         }
       });
     });
-    this.stopRefreshChecks = this.gmail.onRefreshed(() => this.check());
+    this.stopRefreshChecks = this.gmail.onArrivalCheck(() => this.check());
     window.addEventListener('storage', this.storageChanged);
   }
   private adoptStored(): void {

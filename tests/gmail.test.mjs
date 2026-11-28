@@ -45,7 +45,7 @@ function fixture(saved = []) {
   const auth = {expired: signal(false), renewForAction: () => {}, connected: signal(false), authorizing: signal(false), ready: signal(false), preparing: signal(false), account: signal(null), connectionVersion: signal(0), cancelRequests() {}, useSession(context) {this.context = context;}, disconnect() {this.connected.set(false); this.account.set(null); this.connectionVersion.update(n => n + 1);}, api: async () => {throw new Error('未設定模擬 API');}};
   const injector = createEnvironmentInjector([{provide: BoardStore, useValue: store}, {provide: GmailAuth, useValue: auth}, {provide: ɵEffectScheduler, useValue: scheduler}, {provide: ɵChangeDetectionScheduler, useValue: {notify() {}}}]);
   const gmail = runInInjectionContext(injector, () => new GmailService());
-  const panelViews = [], notifications = {acknowledgeCurrent(identity) {panelViews.push(identity); return true;}};
+  const panelViews = [], notifications = {checking: signal(false), acknowledgeCurrent(identity) {panelViews.push(identity); return true;}};
   const child = createEnvironmentInjector([{provide: GmailService, useValue: gmail}, {provide: GmailNotifications, useValue: notifications}, {provide: BoardStore, useValue: store}, MailTasks, MailReader, DocumentTasks], injector);
   const tasks = child.get(MailTasks), reader = child.get(MailReader);
   const flush = () => {for (let round = 0; round < 30 && [...effects].some(effect => effect.dirty); round++) for (const effect of effects) if (effect.dirty) effect.run();};
@@ -794,7 +794,7 @@ test('右側欄切換不改動工作區視圖，郵件建立按鈕填入獨立�
   } finally {child.destroy(); f.close();}
 });
 
-test('定期列表更新接續新郵件檢查，有效快取不重查，通知失敗不影響郵件', async t => {
+test('收信與列表各自保留成功資料，有效預覽快取不重查新信', async t => {
   t.mock.timers.enable({apis: ['setTimeout', 'setInterval', 'Date'], now: Date.now()});
   const f = fixture(), events = new Map(), checks = []; let notifications, failList = false, failHistory = false;
   try {
@@ -816,10 +816,9 @@ test('定期列表更新接續新郵件檢查，有效快取不重查，通知�
     for (const name of ['online', 'focus', 'visibilitychange']) events.get(name)?.();
     t.mock.timers.tick(3 * 60000); await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(checks, ['profile']); assert.deepEqual([...events.keys()], ['storage']);
-    await f.gmail.load(); f.flush(); assert.deepEqual(checks, ['profile']); assert.equal(notifications.count(), 0);
-    await f.gmail.load(); await f.gmail.load(false, true); f.flush(); assert.equal(checks.length, 1);
-    await f.gmail.load(true); f.flush(); assert.equal(checks.length, 2); assert.equal(notifications.count(), 1);
-    await f.gmail.load(true); f.flush(); assert.equal(checks.length, 3);
+    await f.gmail.load(); f.flush(); assert.deepEqual(checks, ['profile', 'history']); assert.equal(notifications.count(), 1);
+    await f.gmail.load(); await f.gmail.load(false, true); f.flush(); assert.equal(checks.length, 2);
+    await f.gmail.load(true); f.flush(); assert.equal(checks.length, 3); assert.equal(notifications.count(), 1);
     failList = true; await f.gmail.load(true); f.flush(); assert.equal(checks.length, 3); assert.equal(notifications.count(), 1);
     failList = false; failHistory = true; const baseline = notifications.state().historyId;
     await f.gmail.load(true); f.flush(); assert.equal(checks.length, 4); assert.equal(f.gmail.error(), '');
@@ -1419,24 +1418,67 @@ test('獨立標籤名稱優先於日期較新的郵件預覽，舊版預覽在�
   } finally {migrated.close();}
 });
 
-test('頁面在前景時約每五分鐘收信，側欄關閉仍更新；背景、離線與授權失效暫停且不自動授權', async t => {
+test('側欄關閉時前景定期只檢查新信，背景、離線與授權失效暫停且不自動授權', async t => {
   t.mock.timers.enable({apis: ['setTimeout', 'setInterval', 'Date'], now: Date.now()});
-  const f = fixture(), calls = []; let renewals = 0;
+  const f = fixture(), calls = []; let renewals = 0, notifications;
   f.auth.renewForAction = () => {renewals++;};
-  f.auth.api = async path => {calls.push(path); return path === 'labels' ? {labels: [{id: 'INBOX', name: 'INBOX', type: 'system'}]} : {};};
+  f.auth.api = async (path, params) => {
+    calls.push(path);
+    if (path === 'profile') return {historyId: '100'};
+    if (path === 'history') return params.startHistoryId === '100'
+      ? {historyId: '101', history: [{messagesAdded: [{message: {id: 'new'}}]}]} : {historyId: '101'};
+    assert.equal(params.format, 'minimal');
+    return {id: 'new', threadId: 'thread-new', labelIds: ['INBOX', 'UNREAD']};
+  };
   const advance = async minutes => {for (let index = 0; index < minutes; index++) {t.mock.timers.tick(60000); await new Promise(resolve => setImmediate(resolve));}};
   try {
     assert.equal(f.gmail.active(), false);
-    await advance(1); assert.equal(calls.filter(path => path === 'messages').length, 1);
-    await advance(4); assert.equal(calls.filter(path => path === 'messages').length, 1);
-    await advance(1); assert.equal(calls.filter(path => path === 'messages').length, 2);
-    document.visibilityState = 'hidden'; await advance(10); assert.equal(calls.filter(path => path === 'messages').length, 2);
-    document.visibilityState = 'visible'; f.gmail.wake(); await new Promise(resolve => setImmediate(resolve)); assert.equal(calls.filter(path => path === 'messages').length, 3);
-    navigator.onLine = false; f.gmail.wake(); await advance(10); assert.equal(calls.filter(path => path === 'messages').length, 3);
-    navigator.onLine = true; f.gmail.wake(); await new Promise(resolve => setImmediate(resolve)); assert.equal(calls.filter(path => path === 'messages').length, 4);
+    notifications = runInInjectionContext(f.child, () => new GmailNotifications()); f.flush();
+    await advance(1); assert.deepEqual(calls, ['profile']);
+    await advance(4); assert.deepEqual(calls, ['profile']);
+    await advance(1); assert.deepEqual(calls, ['profile', 'history', 'messages/new']); assert.equal(notifications.count(), 1);
+    document.visibilityState = 'hidden'; await advance(10); assert.equal(calls.length, 3);
+    document.visibilityState = 'visible'; f.gmail.wake(); await new Promise(resolve => setImmediate(resolve)); assert.equal(calls.length, 4);
+    navigator.onLine = false; f.gmail.wake(); await advance(10); assert.equal(calls.length, 4);
+    navigator.onLine = true; f.gmail.wake(); await new Promise(resolve => setImmediate(resolve)); assert.equal(calls.length, 5);
     f.auth.connected.set(false); f.auth.expired.set(true); f.flush(); await advance(10); f.gmail.wake();
-    assert.equal(calls.filter(path => path === 'messages').length, 4); assert.equal(renewals, 0);
-    f.gmail.ngOnDestroy(); f.auth.connected.set(true); await advance(10); assert.equal(calls.filter(path => path === 'messages').length, 4);
+    assert.deepEqual(calls, ['profile', 'history', 'messages/new', 'history', 'history']); assert.equal(renewals, 0);
+    f.gmail.ngOnDestroy(); f.auth.connected.set(true); await advance(10); assert.equal(calls.length, 5);
+  } finally {notifications?.ngOnDestroy(); f.close();}
+});
+test('可見列表在信箱無變更時重用 25 封的預覽與討論串，變更、手動更新及時間搜尋重新讀取', async t => {
+  t.mock.timers.enable({apis: ['setTimeout', 'setInterval', 'Date'], now: Date.now()});
+  const f = fixture(), calls = [], ids = Array.from({length: 25}, (_, index) => 'mail' + index);
+  let historyId = '100', labelName = '工作', unread = false;
+  f.auth.api = async path => {
+    calls.push(path);
+    if (path === 'profile') return {historyId};
+    if (path === 'labels') return {labels: [{id: 'INBOX', name: 'INBOX', type: 'system'}, {id: 'Work', name: labelName, type: 'user'}]};
+    if (path === 'messages') return {messages: ids.map(id => ({id}))};
+    const message = id => ({...raw(id), labelIds: unread && id === 'mail0' ? ['INBOX', 'UNREAD'] : ['INBOX']});
+    if (path.startsWith('threads/')) return {id: path.slice(8), messages: [message(path.slice(15))]};
+    return message(path.slice(9));
+  };
+  const advance = async () => {
+    for (let minute = 0; minute < 5; minute++) {t.mock.timers.tick(60000); await new Promise(resolve => setImmediate(resolve));}
+  };
+  try {
+    f.gmail.active.set(true); f.flush(); await f.gmail.load();
+    assert.equal(f.gmail.messages().length, 25);
+    assert.equal(calls.length, 53);
+    calls.length = 0; labelName = '研究工作';
+    await advance();
+    assert.deepEqual(calls, ['labels', 'profile']);
+    assert.equal(f.gmail.labelIndex().get('Work').name, '研究工作');
+    calls.length = 0; historyId = '101'; unread = true;
+    await advance();
+    assert.equal(calls.length, 53);
+    assert.equal(f.gmail.threads().find(thread => thread.mail.id === 'mail0').unread, true);
+    calls.length = 0; await f.gmail.load(true);
+    assert.equal(calls.length, 52); assert.equal(calls.includes('profile'), false);
+    f.gmail.search('newer_than:1d'); f.flush(); await f.gmail.load();
+    calls.length = 0; await advance();
+    assert.equal(calls.length, 52); assert.equal(calls.includes('profile'), false);
   } finally {f.close();}
 });
 test('手動更新每分鐘一次，重複點擊與換篩選不繞過；取消授權不占用更新間隔', async t => {
@@ -1481,9 +1523,11 @@ test('收信尚未返回時不重複讀取，切換帳號不寫回舊結果，�
   const f = fixture(); let reads = 0, release;
   f.auth.api = async path => {
     if (path === 'labels') return {labels: [{id: 'INBOX', name: 'INBOX', type: 'system'}]};
+    if (path === 'profile') return {};
     reads++; return new Promise(resolve => {release = resolve;});
   };
   try {
+    f.gmail.active.set(true); f.flush();
     t.mock.timers.tick(60000); await new Promise(resolve => setImmediate(resolve)); assert.equal(reads, 1);
     t.mock.timers.tick(6 * 60000); await new Promise(resolve => setImmediate(resolve)); assert.equal(reads, 1);
     const pending = release;

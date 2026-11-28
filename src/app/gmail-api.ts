@@ -49,6 +49,12 @@ export class GmailApi {
     return structuredClone(mail);
   }
   async labels(signal?: AbortSignal) { assertMailActive(signal); return readMailLabels(await this.request('labels', undefined, signal)); }
+  async revision(signal?: AbortSignal): Promise<string> {
+    assertMailActive(signal);
+    const profile = await this.request('profile', {fields: 'historyId'}, signal) as {historyId?: unknown} | null;
+    assertMailActive(signal);
+    return typeof profile?.historyId === 'string' && /^\d{1,100}$/.test(profile.historyId) ? profile.historyId : '';
+  }
   async summary(id: string, known: MailPreview[], signal?: AbortSignal, force = false): Promise<MailThreadSummary> {
     assertMailActive(signal);
     if (!/^[A-Za-z0-9_-]{1,200}$/.test(id)) throw new Error('討論串識別碼不正確。');

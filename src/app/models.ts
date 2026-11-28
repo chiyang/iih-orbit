@@ -66,7 +66,7 @@ export interface CalendarTransfer {
 }
 
 export interface BoardState {
-  version: 4 | 5 | 6 | 7 | 8;
+  version: 4 | 5 | 6 | 7 | 8 | 9;
   projects: Project[];
   categories: Category[];
   statuses: BoardStatus[];
@@ -77,6 +77,7 @@ export interface BoardState {
   documentLinks?: DocumentLink[];
   documentDetails?: DocumentDetail[];
   documentOrders?: DocumentOrder[];
+  documentRetirements?: DocumentRetirement[];
   completionEvents?: TaskCompletionEvent[];
   taskLinks?: TaskLink[];
 }
@@ -111,6 +112,8 @@ export interface DocumentSource {
 }
 /** Each addition has its own identity. Removals are permanent for that addition. */
 export interface DocumentLink {id: string; taskId: string; documentId: string; removed?: true}
+/** The source ID and exact additions whose removal must survive historical compaction. */
+export interface DocumentRetirement {id: string; linkIds: string[]}
 /** A task/source description belongs to the observed lifetime of that relation. */
 export interface DocumentDetail {id: string; taskId: string; documentId: string; linkIds: string[]; description: string}
 export interface DocumentOrder {id: string; documentIds: string[]}

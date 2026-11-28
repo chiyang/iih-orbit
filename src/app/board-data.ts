@@ -8,17 +8,18 @@ import { readDeviceIdentity } from './device-data.ts';
 import {readCompletionEvents} from './task-completion-data.ts';
 import {readTaskLinks} from './task-links-data.ts';
 import { readDocumentData, readDocumentPresentations } from './document-data.ts';
+import {readDocumentRetirements} from './document-retirements.ts';
 
 /** Read saved schemas without mutating the source or discarding legacy tasks. */
 export function readBoardState(value: unknown): BoardState | null {
   if (!value || typeof value !== 'object') return null;
   const source = value as Omit<BoardState, 'version'> & {version: unknown; projectName?: unknown};
-  if (![1, 2, 3, 4, 5, 6, 7, 8].includes(source.version as number)) return null;
-  const modern = [4, 5, 6, 7, 8].includes(source.version as number);
-  if (Number(source.version) < 5 && (source.documentSources !== undefined || source.documentLinks !== undefined)) return null;
-  if (Number(source.version) < 6 && (source.documentDetails !== undefined || source.documentOrders !== undefined)) return null;
-  if (Number(source.version) < 7 && source.completionEvents !== undefined || source.version !== 8 && source.taskLinks !== undefined) return null;
-  const completionEvents = Number(source.version) >= 7 ? readCompletionEvents(source.completionEvents) : undefined;
+  if (![1, 2, 3, 4, 5, 6, 7, 8, 9].includes(source.version as number)) return null;
+  const version = source.version as number, modern = version >= 4;
+  if (version < 5 && (source.documentSources !== undefined || source.documentLinks !== undefined)) return null;
+  if (version < 6 && (source.documentDetails !== undefined || source.documentOrders !== undefined)) return null;
+  if (version < 7 && source.completionEvents !== undefined || version < 8 && source.taskLinks !== undefined || version < 9 && source.documentRetirements !== undefined) return null;
+  const completionEvents = version >= 7 ? readCompletionEvents(source.completionEvents) : undefined;
   if (completionEvents === null) return null;
   if (!modern && (typeof source.projectName !== 'string' || !source.projectName.trim())) return null;
   const projects: Project[] = modern ? source.projects : [{id: 'project-legacy', name: (source.projectName as string).trim()}];
@@ -75,7 +76,7 @@ export function readBoardState(value: unknown): BoardState | null {
       const versions: TaskConflictVersion[] = [];
       for (const version of conflict.versions) {
         if (!version || typeof version.key !== 'string' || !version.key || version.key.length > 1000000) return null;
-        const board = version.task === null ? undefined : readBoardState({...source, version: 4, documentSources: undefined, documentLinks: undefined, documentDetails: undefined, documentOrders: undefined, completionEvents: undefined, taskLinks: undefined, taskConflicts: undefined, tasks: [version.task]});
+        const board = version.task === null ? undefined : readBoardState({...source, version: 4, documentSources: undefined, documentLinks: undefined, documentDetails: undefined, documentOrders: undefined, documentRetirements: undefined, completionEvents: undefined, taskLinks: undefined, taskConflicts: undefined, tasks: [version.task]});
         const task = board?.tasks[0];
         if (version.task !== null && (!task || task.id !== conflict.id || task.subtasks.some(item => !item.id) || new Set(task.subtasks.map(item => item.id)).size !== task.subtasks.length)) return null;
         const origin = version.source;
@@ -87,18 +88,20 @@ export function readBoardState(value: unknown): BoardState | null {
     }
     if (new Set(taskConflicts.map(conflict => conflict.id)).size !== taskConflicts.length) return null;
   }
-  const documents = Number(source.version) >= 5 ? readDocumentData(source as BoardState, new Set([...tasks.map(task => task.id), ...taskConflicts?.map(conflict => conflict.id) ?? []])) : undefined;
+  const documents = version >= 5 ? readDocumentData(source as BoardState, new Set([...tasks.map(task => task.id), ...taskConflicts?.map(conflict => conflict.id) ?? []])) : undefined;
   if (documents === null) return null;
-  const presentations = Number(source.version) >= 6 ? readDocumentPresentations({...source, ...documents} as BoardState) : undefined;
+  const presentations = version >= 6 ? readDocumentPresentations({...source, ...documents} as BoardState) : undefined;
   if (presentations === null) return null;
-  const taskLinks = source.version === 8 ? readTaskLinks(source.taskLinks, new Set([...tasks.map(task => task.id), ...taskConflicts?.map(conflict => conflict.id) ?? []])) : undefined;
+  const documentRetirements = version >= 9 ? readDocumentRetirements(source.documentRetirements, source as BoardState) : undefined;
+  if (documentRetirements === null) return null;
+  const taskLinks = version >= 8 ? readTaskLinks(source.taskLinks, new Set([...tasks.map(task => task.id), ...taskConflicts?.map(conflict => conflict.id) ?? []])) : undefined;
   if (taskLinks === null) return null;
   return {
     // Keep an absent archive flag absent so existing cloud backup hashes stay valid.
-    version: modern ? source.version as 4 | 5 | 6 | 7 | 8 : 4, projects: projects.map(project => ({id: project.id, name: project.name.trim(), ...(project.archived === undefined ? {} : {archived: project.archived})})),
+    version: modern ? version as BoardState['version'] : 4, projects: projects.map(project => ({id: project.id, name: project.name.trim(), ...(project.archived === undefined ? {} : {archived: project.archived})})),
     categories: source.categories.map(category => ({id: category.id, name: category.name, color: category.color})),
     statuses: statuses.map(status => ({id: status.id, label: status.label, subtitle: status.subtitle, color: status.color, kind: status.kind, hidden: status.hidden ?? status.kind === 'archived'})), tasks,
-    ...(calendarTransfers ? {calendarTransfers} : {}), ...(taskConflicts ? {taskConflicts} : {}), ...(documents ?? {}), ...(presentations ?? {}), ...(completionEvents ? {completionEvents} : {}), ...(taskLinks ? {taskLinks} : {})
+    ...(calendarTransfers ? {calendarTransfers} : {}), ...(taskConflicts ? {taskConflicts} : {}), ...(documents ?? {}), ...(presentations ?? {}), ...(completionEvents ? {completionEvents} : {}), ...(taskLinks ? {taskLinks} : {}), ...(documentRetirements ? {documentRetirements} : {})
   };
 }
 

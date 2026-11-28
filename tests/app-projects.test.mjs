@@ -28,6 +28,42 @@ after(() => rm(directory, {recursive: true, force: true}));
 
 const task = {id: 'welcome-task', title: '迎新海報', description: '', projectId: 'welcome', categoryId: 'design', status: 'todo', priority: 'medium', startDate: '2026-10-08', startTime: '', dueDate: '2026-10-08', dueTime: '', subtasks: []};
 
+test('側欄分類數與看板可見欄位一致，封存類型、隱藏狀態、垃圾桶及子任務不誤計', async () => {
+  const f = application(), {app, store} = f;
+  try {
+    const archived = {id: 'old-records', label: '舊案', subtitle: '', color: 'blue', kind: 'archived', hidden: true};
+    await store.saveStatus(archived);
+    await store.saveStatus({id: 'hidden-active', label: '內部處理', subtitle: '', color: 'green', kind: 'active', hidden: true});
+    await store.saveTask({...task, id: 'archived-category-task', status: archived.id});
+    await store.saveTask({...task, id: 'hidden-category-task', status: 'hidden-active'});
+    await store.saveTask({...task, id: 'trashed-category-task'}); await store.deleteTask('trashed-category-task');
+    await store.saveTask({...task, id: 'uncategorized-task', categoryId: '', subtasks: [{id: 'first-step', title: '步驟一', done: false}, {id: 'second-step', title: '步驟二', done: true}]});
+    assert.equal(app.sidebarCategoryCount('design'), 3); assert.equal(app.sidebarCategoryCount(''), 1); assert.equal(app.sidebarCategoryCount('missing'), 0);
+    assert.equal(app.columns().reduce((sum, column) => sum + column.tasks.length, 0), app.sidebarCategoryCount('design') + app.sidebarCategoryCount(''));
+    assert.equal(app.categoryCount('design'), 5);
+    app.selectCategory('design'); assert.equal(app.sidebarCategoryCount('design'), app.columns().flatMap(column => column.tasks).length); assert.equal(app.sidebarCategoryCount(''), 1);
+    await store.saveStatus({...archived, hidden: false}); assert.equal(app.sidebarCategoryCount('design'), 4); assert.equal(app.columns().flatMap(column => column.tasks).length, 4);
+    app.selectScope('archived'); assert.equal(app.sidebarCategoryCount('design'), 1); assert.equal(app.columns().flatMap(column => column.tasks).length, 1);
+    app.selectScope('done'); assert.equal(app.sidebarCategoryCount('design'), 1); assert.equal(app.sidebarCategoryCount(''), 0);
+    store.switchWorkspace('second'); assert.equal(app.sidebarCategoryCount('design'), 0); assert.equal(app.sidebarCategoryCount(''), 0);
+  } finally {f.close();}
+});
+
+test('側欄分類計數沿用專案與各篩選，選取分類不把其他分類歸零，任務變更即時更新', async () => {
+  const f = application(), {app, store} = f;
+  try {
+    await store.saveCategory({id: 'writing', name: '文書', color: 'blue'});
+    const matching = {...task, title: '符合篩選', priority: 'high', pinned: true, startDate: '', dueDate: ''};
+    for (const item of [{...matching, id: 'matching-design'}, {...matching, id: 'matching-unassigned', categoryId: ''}, {...matching, id: 'matching-writing', categoryId: 'writing'}, {...matching, id: 'other-project', projectId: 'website', categoryId: 'writing'}, {...matching, id: 'low-priority', categoryId: 'writing', priority: 'low'}]) await store.saveTask(item);
+    app.now.set(new Date()); app.projectFilter.set('welcome'); app.query.set('符合'); app.priorityFilter.set('high'); app.pinnedOnly.set(true); app.recentOnly.set(true); app.deadlineFilter.set('unset'); app.categoryFilter.set('design');
+    assert.deepEqual(['design', '', 'writing'].map(id => app.sidebarCategoryCount(id)), [1, 1, 1]); assert.deepEqual(app.columns().flatMap(column => column.tasks).map(item => item.id), ['matching-design']);
+    app.categoryFilter.set('writing'); assert.deepEqual(['design', '', 'writing'].map(id => app.sidebarCategoryCount(id)), [1, 1, 1]); assert.deepEqual(app.columns().flatMap(column => column.tasks).map(item => item.id), ['matching-writing']);
+    app.projectFilter.set('website'); assert.deepEqual(['design', '', 'writing'].map(id => app.sidebarCategoryCount(id)), [0, 0, 1]); assert.deepEqual(app.columns().flatMap(column => column.tasks).map(item => item.id), ['other-project']);
+    await store.saveTask({...store.tasks().find(item => item.id === 'other-project'), pinned: false}); assert.equal(app.sidebarCategoryCount('writing'), 0); assert.equal(app.columns().flatMap(column => column.tasks).length, 0);
+    app.projectFilter.set('welcome'); await store.deleteTask('matching-design'); assert.equal(app.sidebarCategoryCount('design'), 0); assert.equal(app.sidebarCategoryCount(''), 1); assert.equal(app.sidebarCategoryCount('writing'), 1);
+  } finally {f.close();}
+});
+
 test('相關任務草稿可恢復及取消，只有儲存才建立雙向跨專案連結', async () => {
   const f = application(), {app, store} = f;
   try {

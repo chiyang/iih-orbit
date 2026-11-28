@@ -117,6 +117,9 @@ export function descriptionsForTask(board: BoardState, taskId: string): Document
   return documentsForTask(board, taskId).map(source => ({documentId: source.id, description: details.get(source.id) ?? ''}));
 }
 export const taskInformationKey = (board: BoardState, taskId: string): string => JSON.stringify(descriptionsForTask(board, taskId));
+export function taskDocumentLinkKey(links: readonly DocumentLink[] | undefined, taskId: string): string {
+  return JSON.stringify((links ?? []).filter(link => link.taskId === taskId && !link.removed).map(link => [link.id, link.documentId]).sort(([a], [b]) => a.localeCompare(b)));
+}
 
 /** Build once for history and activity tracking instead of scanning every source for every task. */
 export function indexTaskInformation(board: BoardState): Map<string, DocumentDescription[]> {

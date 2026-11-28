@@ -23,7 +23,7 @@ export function mergeTaskLinks(groups: readonly (readonly TaskLink[])[]): TaskLi
   }
   return [...links.values()].sort((a, b) => a.id.localeCompare(b.id));
 }
-export function withTaskLinks<T extends BoardState>(board: T, links: TaskLink[]): T {return {...withCompletionEvents(board, board.completionEvents ?? []), version: 8, taskLinks: links};}
+export function withTaskLinks<T extends BoardState>(board: T, links: TaskLink[]): T {return {...withCompletionEvents(board, board.completionEvents ?? []), version: board.version >= 8 ? board.version : 8, taskLinks: links};}
 export function relatedTaskIds(board: BoardState, taskId: string): string[] {
   return [...new Set(board.taskLinks?.flatMap(link => !link.removed && link.taskIds.includes(taskId) ? link.taskIds.filter(id => id !== taskId) : []) ?? [])].sort();
 }

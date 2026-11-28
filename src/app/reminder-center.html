@@ -43,8 +43,6 @@
       } @empty {<div class="reminder-empty"><app-icon name="circleCheck" /><strong>{{ listItems().length ? '目前篩選沒有符合的提醒' : '這個範圍沒有提醒' }}</strong><p>{{ listItems().length ? '可調整來源與月曆選擇，或清除此列表篩選。' : '可切換其他日期或查看到期任務。' }}</p></div>}
     </div>
     @if (activeTab() === 'today' || activeTab() === 'tomorrow' || activeTab() === 'next-week') {<p class="reminder-help">依開始日期整理，包含全天安排；跨日項目只在開始日列入。Google 活動為唯讀。</p>}
-    @if (activeTab() === 'this-week') {<p class="reminder-help">包含排程與本週重疊的待完成任務及 Google 活動。</p>}
-    <p class="reminder-help">查看近期提醒後，收起所選空間範圍的提醒徽章；「新提醒」標記保留至這次瀏覽結束。新增、改期或進入今日／逾期時會再提示。</p>
     @if (reminders.historyWarning()) {<p class="reminder-warning" role="status">{{ reminders.historyWarning() }}</p>}
     @if (reminders.warning()) {<p class="reminder-warning" role="status">{{ reminders.warning() }}</p>}
     @if (reminders.attentionWarning()) {<p class="reminder-warning" role="status">{{ reminders.attentionWarning() }}</p>}

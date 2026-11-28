@@ -5,6 +5,7 @@ import {createBackup} from '../src/app/backup-data';
 import {emptyWorkspace} from '../src/app/workspace-data';
 import {WORKSPACE_STORAGE_KEY} from '../src/app/stored-data';
 import {documentFromUrl} from '../src/app/document-data';
+import {documentCleanupCandidates, prepareDocumentRetirement} from '../src/app/document-source-cleanup';
 
 /** Run only on an isolated test origin. These records are synthetic and contain no credentials. */
 export async function runRecordBrowserTests(): Promise<string[]> {
@@ -92,6 +93,28 @@ export async function runRecordBrowserTests(): Promise<string[]> {
       check(JSON.stringify(await repository.read()) === JSON.stringify(beforeDocumentFailure), '文件交易失敗不留下來源、任務或關聯的部分變更');
       check((await first.linkDocument('task-2', document)).ok && !first.hasUnsavedChanges(), '儲存恢復後可重試完整文件變更');
       check((await first.importBackup(withDocuments, first.revision())).ok && first.tasksForDocument(document).length === 2, '原生 IndexedDB 還原保留雙向關聯');
+      for (const id of ['task-0', 'task-1']) {
+        const context = first.taskContext(id);
+        check((await first.saveTask(context.original!, context, undefined, [])).ok, '先解除文件關聯 ' + id);
+      }
+      const retirementStore = new BoardStore();
+      try {
+        await retirementStore.snapshotForExport();
+        const context = prepareDocumentRetirement(documentCleanupCandidates(...retirementStore.documentCleanupInputs()), retirementStore.generation());
+        const beforeRetirement = await repository.read();
+        IDBObjectStore.prototype.put = function(value, ...args) {
+          if (value.key.includes('documentRetirements')) throw new DOMException('測試退役標記寫入失敗', 'QuotaExceededError');
+          return originalPut.call(this, value, ...args);
+        };
+        try {check(!(await retirementStore.retireDocumentSources(context)).ok, '退役標記寫入失敗時拒絕套用壓縮');}
+        finally {IDBObjectStore.prototype.put = originalPut;}
+        check(JSON.stringify(await repository.read()) === JSON.stringify(beforeRetirement), '退役交易失敗時保留原來源及歷史事件');
+        const outcome = await retirementStore.retireDocumentSources(context);
+        check(outcome.ok && outcome.persisted && outcome.compressed === 2, '原生交易成功後同時刪除來源快照並壓縮兩份關聯');
+        const afterRetirement = (await repository.read())!.state.workspaces[0];
+        check(afterRetirement.documentRetirements?.[0].linkIds.length === 2 && !afterRetirement.documentSources?.length && !afterRetirement.documentLinks?.length, '重新讀取 IndexedDB 時保留退役標記與已壓縮狀態');
+      } finally {retirementStore.ngOnDestroy();}
+      await first.snapshotForExport();
       const count = (await repository.read())!.state.workspaces[0].tasks.length;
       IDBObjectStore.prototype.put = function() {throw new DOMException('測試容量不足', 'QuotaExceededError');};
       try {

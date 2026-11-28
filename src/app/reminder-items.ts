@@ -66,8 +66,15 @@ export function itemsForReminderTab(items: readonly ReminderItem[], tab: Reminde
   }
   const window = startWindow(now, tab);
   if (tab === 'this-week') {
+    const remainingWeek = {start: now.getTime(), end: window.end};
+    const remainingDays = {start: parseDate(dateKey(now)).getTime(), end: window.end};
     const scheduledStart = (item: ReminderItem) => item.start ?? taskMoment(item.task.dueDate, item.task.dueTime)!;
-    return items.filter(item => workspaces.has(item.workspaceId) && taskInWeek(item.task, window, item.external ? [] : workspaces.get(item.workspaceId)!.statuses))
+    return items.filter(item => {
+      const owner = workspaces.get(item.workspaceId);
+      if (!owner) return false;
+      if (item.external) return taskInWeek(item.external.task, item.allDay ? remainingDays : remainingWeek, []);
+      return taskInWeek(item.task, window, owner.statuses);
+    })
       .sort((left, right) => scheduledStart(left) - scheduledStart(right) || left.task.title.localeCompare(right.task.title, 'zh-Hant-TW'));
   }
   return items.filter(item => item.start !== null && item.start >= window.start && item.start < window.end

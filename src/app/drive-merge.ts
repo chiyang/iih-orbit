@@ -12,6 +12,7 @@ import type { DocumentDetail, DocumentLink, DocumentOrder, DocumentSource } from
 import type {TaskCompletionEvent} from './models.ts';
 import {mergeCompletionEvents, withCompletionEvents} from './task-completion-data.ts';
 import {mergeTaskLinks, reconcileTaskLinks, withTaskLinks} from './task-links-data.ts';
+import {applyDocumentRetirements, indexDocumentRetirements} from './document-retirements.ts';
 
 type RecordValue = Record<string, unknown>;
 const object = (value: unknown): value is RecordValue => !!value && typeof value === 'object' && !Array.isArray(value);
@@ -259,6 +260,14 @@ function normalizeResolvedTasks(base: OrbitBackup, backups: OrbitBackup[], proje
   return unsafe;
 }
 
+/** A whole-version choice can pick older content while still respecting known removals. */
+export function preserveDocumentRetirements(backup: OrbitBackup, observed: readonly OrbitBackup[]): OrbitBackup {
+  const markers = indexDocumentRetirements([backup, ...observed].flatMap(value => value.data.workspaces));
+  if (!backup.data.workspaces.some(workspace => markers.has(workspace.id))) return backup;
+  const workspaces = backup.data.workspaces.map(workspace => applyDocumentRetirements(workspace, markers.get(workspace.id) ?? []));
+  return readBackup({...backup, formatVersion: backupFormat(workspaces, backup.driveSources), data: {...backup.data, workspaces}});
+}
+
 /** All branches compare with the same base. Explicit preference affects conflicting fields only. */
 export function mergeDriveBackups(baseInput: OrbitBackup, inputs: OrbitBackup[], preferred?: number, deferTasks = false): {backup: OrbitBackup; conflicts: string[]} {
   if (!inputs.length || (preferred !== undefined && (!Number.isInteger(preferred) || preferred < 0 || preferred >= inputs.length))) throw new Error('請提供有效的整併內容。');
@@ -276,15 +285,17 @@ export function mergeDriveBackups(baseInput: OrbitBackup, inputs: OrbitBackup[],
     }));
   }
   const allWorkspaces = [base, ...backups].flatMap(backup => backup.data.workspaces);
+  const retirements = indexDocumentRetirements(allWorkspaces);
+  const withRetirements = (workspace: OrbitBackup['data']['workspaces'][number]) => applyDocumentRetirements(workspace, retirements.get(workspace.id) ?? []);
   const modernDocuments = new Set(allWorkspaces.filter(workspace => workspace.version >= 6).map(workspace => workspace.id));
   const completionWorkspaces = new Set(allWorkspaces.filter(workspace => workspace.version >= 7).map(workspace => workspace.id));
-  const linkedWorkspaces = new Set(allWorkspaces.filter(workspace => workspace.version === 8).map(workspace => workspace.id));
+  const linkedWorkspaces = new Set(allWorkspaces.filter(workspace => workspace.version >= 8).map(workspace => workspace.id));
   const taskLinks = new Map([...linkedWorkspaces].map(id => [id, mergeTaskLinks(allWorkspaces.filter(workspace => workspace.id === id).map(workspace => workspace.taskLinks ?? []))]));
   const completionEvents = new Map([...completionWorkspaces].map(id => [id, mergeCompletionEvents(allWorkspaces.filter(workspace => workspace.id === id).map(workspace => workspace.completionEvents ?? []))]));
-  const documentStates = new Map([...modernDocuments].map(id => ['data.workspaces[' + id + ']', mergeDocumentLinks(allWorkspaces.filter(workspace => workspace.id === id).map(workspace => workspace.documentLinks ?? []))]));
+  const documentStates = new Map([...modernDocuments].map(id => ['data.workspaces[' + id + ']', mergeDocumentLinks(allWorkspaces.filter(workspace => workspace.id === id).map(workspace => withRetirements(workspace).documentLinks ?? []))]));
   const project = (backup: OrbitBackup): RecordValue => {
     const projection = content(backup);
-    projection['workspaces'] = (projection['workspaces'] as OrbitBackup['data']['workspaces']).map(workspace => linkedWorkspaces.has(workspace.id) ? withTaskLinks(workspace, taskLinks.get(workspace.id)!) : workspace).map(workspace => completionWorkspaces.has(workspace.id) ? withCompletionEvents(workspace, completionEvents.get(workspace.id)!) : workspace).map(workspace => modernDocuments.has(workspace.id)
+    projection['workspaces'] = (projection['workspaces'] as OrbitBackup['data']['workspaces']).map(withRetirements).map(workspace => linkedWorkspaces.has(workspace.id) ? withTaskLinks(workspace, taskLinks.get(workspace.id)!) : workspace).map(workspace => completionWorkspaces.has(workspace.id) ? withCompletionEvents(workspace, completionEvents.get(workspace.id)!) : workspace).map(workspace => modernDocuments.has(workspace.id)
       ? {...workspace, version: workspace.version >= 7 ? workspace.version : 6, documentSources: workspace.documentSources ?? [], documentLinks: workspace.documentLinks ?? [], documentDetails: workspace.documentDetails ?? [],
         documentOrders: workspace.documentOrders ?? workspace.tasks.map(task => ({id: task.id, documentIds: documentsForTask(workspace, task.id).map(source => source.id)}))} : workspace);
     return projection;
@@ -314,14 +325,15 @@ export function mergeDriveBackups(baseInput: OrbitBackup, inputs: OrbitBackup[],
       // The task itself carries later edits; resolved snapshots only retain the decision history.
       if (variants.size >= 2) records.push({id, versions: [...variants.values()].sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0), ...(resolution ? {resolved: resolution} : {})});
     }
-    return reconcileDocumentTasks({...workspace, tasks, ...(records.length ? {taskConflicts: records.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)} : {})});
+    return withRetirements(reconcileDocumentTasks({...workspace, tasks, ...(records.length ? {taskConflicts: records.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)} : {})}));
   });
   // Interdependent changes can be individually valid yet form an invalid schedule or reference.
   workspaces = workspaces.map(reconcileTaskLinks).flatMap(workspace => {
     if (readWorkspaceState({version: 1, activeWorkspaceId: workspace.id, workspaces: [workspace]})) return [workspace];
     merger.conflicts.add('data.workspaces[' + workspace.id + '].references');
-    let fallback = selected.data.workspaces.find(value => value.id === workspace.id);
-    if (!fallback) return [];
+    const chosen = selected.data.workspaces.find(value => value.id === workspace.id);
+    if (!chosen) return [];
+    let fallback = withRetirements(chosen);
     if (linkedWorkspaces.has(fallback.id)) fallback = reconcileTaskLinks(withTaskLinks(fallback, taskLinks.get(fallback.id)!));
     if (completionWorkspaces.has(fallback.id)) fallback = withCompletionEvents(fallback, completionEvents.get(fallback.id)!);
     return [fallback];
@@ -340,5 +352,5 @@ export function mergeDriveBackups(baseInput: OrbitBackup, inputs: OrbitBackup[],
       ...(local.drive ? {drive: {...local.drive, workspaceIds: local.drive.workspaceIds.filter(id => workspaceIds.includes(id))}} : {})}
       : {calendarSources: calendars})};
   try {return {backup: readBackup(candidate), conflicts: [...merger.conflicts]};}
-  catch {return {backup: selected, conflicts: [...merger.conflicts, 'data.references']};}
+  catch {return {backup: preserveDocumentRetirements(selected, [base, ...backups]), conflicts: [...merger.conflicts, 'data.references']};}
 }

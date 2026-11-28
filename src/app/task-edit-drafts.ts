@@ -1,6 +1,6 @@
 import type {TaskEditContext} from './board-store';
 import type {DocumentDescription, DocumentSource, Task} from './models';
-import {readDocumentSource} from './document-data';
+import {readDocumentSource} from './document-data.ts';
 
 export interface TaskDraftSnapshot {
   context: TaskEditContext;
@@ -14,7 +14,8 @@ export interface TaskDraftSnapshot {
   documentInput: {name: string; url: string; adding: boolean};
 }
 export interface LocalTaskDraft {id: string; savedAt: string; snapshot: TaskDraftSnapshot; raw: string}
-const PREFIX = 'iih-orbit-task-edit-draft-v1:';
+export const TASK_EDIT_DRAFT_PREFIX = 'iih-orbit-task-edit-draft-v1:';
+const PREFIX = TASK_EDIT_DRAFT_PREFIX;
 const string = (value: unknown, limit: number): value is string => typeof value === 'string' && value.length <= limit;
 function task(value: Task | null | undefined): value is Task {
   return !!value && string(value.id, 500) && !!value.id && string(value.title, 100) && string(value.description, 20000)
@@ -49,6 +50,10 @@ export class TaskEditDrafts {
     return this.entries().filter(entry => entry.snapshot.context.generation === context.generation
       && entry.snapshot.context.workspaceId === context.workspaceId && entry.snapshot.context.original?.id === context.original?.id)
       .sort((a, b) => b.savedAt.localeCompare(a.savedAt))[0] ?? null;
+  }
+  documentSourceIds(generation: string): string[] {
+    return this.entries().filter(entry => entry.snapshot.context.generation === generation)
+      .flatMap(({snapshot}) => [...snapshot.documents.map(source => source.id), ...snapshot.context.documentLinks?.filter(link => !link.removed).map(link => link.documentId) ?? []]);
   }
   remove(id: string, expected?: string): void {
     if (expected !== undefined && localStorage.getItem(PREFIX + id) !== expected) return;

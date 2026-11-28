@@ -1,4 +1,4 @@
-import { taskInformationKey } from './document-data';
+import { taskDocumentLinkKey, taskInformationKey } from './document-data';
 import { A11yModule } from '@angular/cdk/a11y';
 import { CdkScrollable } from '@angular/cdk/scrolling';
 import { afterNextRender, afterRenderEffect, Component, computed, DestroyRef, effect, ElementRef, HostListener, inject, Injector, signal, untracked, viewChild } from '@angular/core';
@@ -728,7 +728,7 @@ export class App {
     const workspace = this.store.workspaces().find(item => item.id === context.workspaceId);
     const current = context.original ? workspace?.tasks.find(task => task.id === context.original!.id) ?? null : null;
     return this.store.generation() !== context.generation || !workspace || JSON.stringify(current) !== JSON.stringify(context.original)
-      || !!context.original && JSON.stringify(workspace.documentLinks?.filter(link => link.taskId === context.original!.id) ?? []) !== JSON.stringify(context.documentLinks ?? [])
+      || !!context.original && taskDocumentLinkKey(workspace.documentLinks, context.original.id) !== taskDocumentLinkKey(context.documentLinks, context.original.id)
       || !!context.original && context.informationKey !== undefined && taskInformationKey(workspace, context.original.id) !== context.informationKey
       || !!context.original && context.relatedTasksKey !== undefined && relatedTasksKey(workspace, context.original.id) !== context.relatedTasksKey;
   });
@@ -763,14 +763,14 @@ export class App {
 
   readonly thisWeekRange = computed(() => currentWeekRange(this.now()));
   readonly thisWeekCount = computed(() => this.store.tasks().filter(task => taskInWeek(task, this.thisWeekRange(), this.statuses())).length);
-  readonly visibleTasks = computed(() => {
+  private readonly filteredTasks = computed(() => {
     const search = this.query().trim().toLocaleLowerCase(), deadline = this.deadlineFilter();
     return tasksForProject(this.store.tasks(), this.selectedProjectId()).filter(task => {
       const matchesQuery = !search || `${task.title} ${task.description} ${this.category(task.categoryId).name} ${this.projectName(task.projectId)}`.toLocaleLowerCase().includes(search);
       const matchesDate = deadline === 'all' || (deadline === 'unset' ? !task.dueDate
         : deadline === 'this-week' ? taskInWeek(task, this.thisWeekRange(), this.statuses())
         : deadlineState(task, this.now(), this.effectiveDeadlineDays(), this.statuses()) === deadline);
-      return matchesQuery && (this.categoryFilter() === 'all' || task.categoryId === this.categoryFilter())
+      return matchesQuery
         && matchesDate
         && (!this.pinnedOnly() || !!task.pinned)
         && (!this.recentOnly() || recentlyEdited(task, this.now()))
@@ -779,6 +779,13 @@ export class App {
         && (this.scope() !== 'done' || this.store.isDone(task))
         && (this.scope() !== 'archived' || this.store.isArchived(task));
     });
+  });
+  readonly visibleTasks = computed(() => this.filteredTasks().filter(task => this.categoryFilter() === 'all' || task.categoryId === this.categoryFilter()));
+  private readonly sidebarCategoryCounts = computed(() => {
+    const statuses = new Set(boardStatusesForScope(this.statuses(), this.scope()).map(status => status.id));
+    const counts = new Map<string, number>();
+    for (const task of this.filteredTasks()) if (statuses.has(task.status)) counts.set(task.categoryId, (counts.get(task.categoryId) ?? 0) + 1);
+    return counts;
   });
   readonly columns = computed(() => boardStatusesForScope(this.statuses(), this.scope()).map(column => ({...column, tasks: this.visibleTasks().filter(task => task.status === column.id)})));
   readonly navigationTitle = computed(() => {
@@ -1040,6 +1047,10 @@ export class App {
 
   categoryCount(id: string): number {
     return this.store.tasks().filter(task => task.categoryId === id).length;
+  }
+
+  sidebarCategoryCount(id: string): number {
+    return this.sidebarCategoryCounts().get(id) ?? 0;
   }
 
   completedSubtasks(task: Task): number {

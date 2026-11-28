@@ -24,9 +24,9 @@
     <div class="nav-label category-heading"><span id="category-section-title">任務分類</span><button class="tiny-icon" aria-label="管理任務分類" title="管理任務分類" (click)="openCategories()"><app-icon name="plus" /></button></div>
     <nav class="category-nav" aria-label="任務分類">
       @for (category of store.categories(); track category.id) {
-        <button [class.active]="!trashOpen() && !overviewOpen() && categoryFilter() === category.id" (click)="selectCategory(category.id)"><span class="category-dot" [orbitColor]="category.color"></span><span>{{ category.name }}</span><small>{{ categoryCount(category.id) }}</small></button>
+        <button [class.active]="!trashOpen() && !overviewOpen() && categoryFilter() === category.id" (click)="selectCategory(category.id)"><span class="category-dot" [orbitColor]="category.color"></span><span>{{ category.name }}</span><small>{{ sidebarCategoryCount(category.id) }}</small></button>
       }
-      <button [class.active]="!trashOpen() && !overviewOpen() && categoryFilter() === ''" (click)="selectCategory('')"><span class="category-dot" orbitColor="gray"></span><span>未分類</span><small>{{ categoryCount('') }}</small></button>
+      <button [class.active]="!trashOpen() && !overviewOpen() && categoryFilter() === ''" (click)="selectCategory('')"><span class="category-dot" orbitColor="gray"></span><span>未分類</span><small>{{ sidebarCategoryCount('') }}</small></button>
     </nav>
     <button class="manage-categories" (click)="openCategories()"><app-icon name="tag" />管理分類</button>
     </section>

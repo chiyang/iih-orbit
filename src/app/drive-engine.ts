@@ -2,7 +2,9 @@ import type { BackupKind, OrbitBackup } from './backup-data.ts';
 import { backupHash, createDriveDocument, DriveCollectionDeleted, syncHash, versionGraph } from './drive-data.ts';
 import type { DriveDocument, DriveFile, DriveRuntime } from './drive-data.ts';
 import type { DriveRepository } from './drive-repository.ts';
-import { commonDriveAncestor, mergeDriveBackups } from './drive-merge.ts';
+import { commonDriveAncestor, mergeDriveBackups, preserveDocumentRetirements } from './drive-merge.ts';
+
+const baselineHashVersion = (backup: OrbitBackup) => backup.formatVersion === 11 ? 11 : backup.driveSources ? 10 : 4;
 
 export interface DriveOperations {
   list(): Promise<DriveFile[]>;
@@ -133,20 +135,26 @@ export class DriveEngine {
     if (!graph.heads.some(head => head.id === file.id) || (reviewedHeads ? JSON.stringify(actualHeads) !== JSON.stringify([...reviewedHeads].sort()) : graph.heads.length !== 1)) throw new Error('雲端版本已更新或有分歧，請重新選擇最新版本。');
     if (graph.heads.length > 20) throw new Error('這份資料有超過 20 份不同內容，請先保留需要的副本或刪除不需要的內容。');
     const document = await this.api.read(file); this.check();
+    const observed = await this.retirementVersions(graph.heads, file.id);
+    const selected = observed.length ? preserveDocumentRetirements(document, observed) : document;
     const latest = versionGraph((await this.api.list()).filter(value => value.cloud.datasetId === file.cloud.datasetId)); this.check();
     if (JSON.stringify(latest.heads.map(head => head.cloud.versionId).sort()) !== JSON.stringify(actualHeads)) throw new Error('確認期間雲端資料已更新，請重新查看後使用。');
     await this.api.assertAvailable(file.cloud.datasetId); this.check();
-    await this.board.apply(document, expectedRevision, document.data.workspaces.map(w => w.id)); this.check();
-    state.link = {datasetId: document.cloud.datasetId, kind: document.kind, workspaceIds: document.kind === 'workspaces' ? document.data.workspaces.map(w => w.id) : [], baseVersionId: document.cloud.versionId, baseHash: await syncHash(document), baseHashVersion: document.driveSources ? 10 : 4, baseBackupHash: await backupHash(document)};
+    await this.board.apply(selected, expectedRevision, document.data.workspaces.map(w => w.id)); this.check();
+    state.link = {datasetId: document.cloud.datasetId, kind: document.kind, workspaceIds: document.kind === 'workspaces' ? document.data.workspaces.map(w => w.id) : [], baseVersionId: document.cloud.versionId, baseHash: await syncHash(document), baseHashVersion: baselineHashVersion(document), baseBackupHash: await backupHash(document)};
     state.base = document; delete state.mergeBase;
     delete state.conflict; await this.persist(state);
     if (graph.heads.length > 1) {
-      await this.queue(state, await createDriveDocument(document, document.cloud.datasetId, actualHeads, 'sync'));
+      await this.queue(state, await createDriveDocument(selected, document.cloud.datasetId, actualHeads, 'sync'));
       await this.flush();
       const after = versionGraph((await this.api.list()).filter(value => value.cloud.datasetId === file.cloud.datasetId)); this.check();
       const saved = await this.state();
       if (after.heads.length !== 1 || after.heads[0].cloud.versionId !== saved.link!.baseVersionId) {saved.conflict = after.heads.map(head => head.cloud.versionId).sort(); await this.persist(saved);}
     }
+  }
+  private async retirementVersions(heads: DriveFile[], skipId?: string): Promise<DriveDocument[]> {
+    const documents = await Promise.all(heads.filter(file => file.id !== skipId && file.cloud.formatVersion >= 11).map(file => this.api.read(file)));
+    this.check(); return documents;
   }
   async refreshConflict(files: DriveFile[]): Promise<boolean> {
     const state = await this.state(), link = state.link;
@@ -261,7 +269,7 @@ export class DriveEngine {
     this.check();
     if (graph.heads.length === 1 && head.kind === link.kind && headHash === localHash) {
       if (head.cloud.versionId !== link.baseVersionId) { const document = legacyHead ?? await this.api.read(head); this.check(); state.base = document; link.baseBackupHash = await backupHash(document); this.check(); }
-      link.baseVersionId = head.cloud.versionId; link.baseHash = localHash; link.baseHashVersion = local.backup.driveSources ? 10 : 4; delete state.conflict; delete state.mergeBase; await this.persist(state); return;
+      link.baseVersionId = head.cloud.versionId; link.baseHash = localHash; link.baseHashVersion = baselineHashVersion(local.backup); delete state.conflict; delete state.mergeBase; await this.persist(state); return;
     }
     if (graph.heads.length === 1 && head.cloud.versionId !== link.baseVersionId && !dirty && graph.descendant(head.cloud.versionId, link.baseVersionId)) {
       const document = legacyHead ?? await this.api.read(head); this.check();
@@ -269,7 +277,7 @@ export class DriveEngine {
       if (document.kind !== link.kind || (link.kind === 'workspaces' && (document.data.workspaces.length !== link.workspaceIds.length || document.data.workspaces.some(w => !link.workspaceIds.includes(w.id))))) throw new Error('雲端集合範圍變更，請重新預覽並接續。');
       await this.board.apply(document, local.revision, link.workspaceIds); this.check();
       state.base = document;
-      link.baseVersionId = head.cloud.versionId; link.baseHash = await syncHash(document); link.baseHashVersion = document.driveSources ? 10 : 4; link.baseBackupHash = await backupHash(document); delete state.conflict; delete state.mergeBase; await this.persist(state); return;
+      link.baseVersionId = head.cloud.versionId; link.baseHash = await syncHash(document); link.baseHashVersion = baselineHashVersion(document); link.baseBackupHash = await backupHash(document); delete state.conflict; delete state.mergeBase; await this.persist(state); return;
     }
     if ((graph.heads.length > 1 || head.cloud.versionId !== link.baseVersionId) && await this.autoMerge(state, local, files)) return;
     if (graph.heads.length === 1 && head.cloud.versionId === link.baseVersionId) {
@@ -322,6 +330,7 @@ export class DriveEngine {
       }
       if (selected.kind !== link.kind || (link.kind === 'workspaces' && (selected.data.workspaces.length !== link.workspaceIds.length || selected.data.workspaces.some(w => !link.workspaceIds.includes(w.id))))) throw new Error('雲端集合範圍不同，請改用匯入副本。');
     }
+    let merged = false;
     if (base && this.scope(base, state)) {
       const documents = await Promise.all(graph.heads.map(file => cloudChoice && file.id === cloudChoice.id ? selected as DriveDocument
         : state.base?.cloud.versionId === file.cloud.versionId && state.base.cloud.fileHash === file.cloud.fileHash ? state.base : this.api.read(file))); this.check();
@@ -329,8 +338,10 @@ export class DriveEngine {
         const inputs = [local.backup, ...documents];
         const preferred = cloudChoice ? documents.findIndex(document => document.cloud.versionId === cloudChoice.cloud.versionId) + 1 : 0;
         selected = mergeDriveBackups(base, inputs, preferred).backup;
+        merged = true;
       }
     }
+    if (!merged) selected = preserveDocumentRetirements(selected, [local.backup, ...state.base ? [state.base] : [], ...await this.retirementVersions(graph.heads, cloudChoice?.id)]);
     if (!this.scope(selected, state)) throw new Error('整併後的工作空間範圍不同，請改用匯入副本。');
     await this.publishMerge(state, selected, local.revision, graph.heads, purpose);
   }
