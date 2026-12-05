@@ -21,6 +21,7 @@ Orbit 是瀏覽器端的單人任務管理工具，沒有自建後端。核心�
 | 系統開始通知開關、提前時間、全天時刻及 Google 活動開關 | localStorage：`iih-orbit-system-notifications-v1` | 不匯出／同步；預設停用，只在目前瀏覽器同來源分頁接續 |
 | 系統開始通知的去重識別 | localStorage：`iih-orbit-system-notification-delivery-v1` | 不匯出／同步；依資料世代隔離，過期回收，最多 2000 筆有效識別 |
 | 最近 50 步工作資料操作的復原與重做紀錄 | 目前分頁記憶體 | 不匯出；重新整理後清除 |
+| 文件來源退役及已壓縮關聯的識別 `documentRetirements` | IndexedDB：`iih-orbit-workspaces-v1`，各工作空間按來源保存 | 全部／選定工作空間備份及 Drive 同步；看板格式 9、JSON／Drive 格式 11，移除識別沒有時間期限 |
 | Calendar 活動、來源版本與同步游標 | IndexedDB：`iih-orbit-calendar-v1` | 不匯出／同步 |
 | Calendar 未過期讀取憑證 | localStorage：`iih-orbit-google-session-v1` | 不匯出／同步 |
 | Calendar 未過期移轉／寫入憑證 | localStorage：`iih-orbit-calendar-write-session-v1` | 不匯出／同步 |

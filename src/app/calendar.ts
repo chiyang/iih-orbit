@@ -80,7 +80,7 @@ export class Calendar {
   readonly today = computed(() => dateKey(this.now()));
   readonly weekScroller = viewChild<ElementRef<HTMLDivElement>>('weekScroller');
   readonly monthScroller = viewChild<ElementRef<HTMLDivElement>>('monthScroller');
-  // Resetting this flag must not rerun the render effect and interrupt horizontal smooth scrolling.
+  // Resetting this flag must not rerun the render effect and interrupt smooth scrolling.
   private todayScrollRequested = false;
   readonly fullDayHours = signal(false);
   readonly widthMode = computed(() => this.preferences.calendarWidth?.() ?? 'wide');
@@ -212,14 +212,32 @@ export class Calendar {
 
   private scrollToToday(): void {
     const week = this.mode() === 'week', scroller = (week ? this.weekScroller() : this.monthScroller())?.nativeElement;
-    if (!scroller || scroller.scrollWidth <= scroller.clientWidth) return;
+    if (!scroller) return;
     const day = scroller.querySelector<HTMLElement>(week ? '.week-date.week-today' : '.calendar-day.today');
     if (!day) return;
-    const gutter = week ? scroller.querySelector<HTMLElement>('.week-timezone')?.getBoundingClientRect().width ?? 0 : 0;
+    const page = scroller.ownerDocument.defaultView;
+    const behavior = page?.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth';
     const bounds = day.getBoundingClientRect(), viewport = scroller.getBoundingClientRect();
-    const left = scroller.scrollLeft + bounds.left - viewport.left - scroller.clientLeft - gutter - (scroller.clientWidth - gutter - bounds.width) / 2;
-    const reducedMotion = scroller.ownerDocument.defaultView?.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    scroller.scrollTo({left: Math.max(0, Math.min(left, scroller.scrollWidth - scroller.clientWidth)), top: scroller.scrollTop, behavior: reducedMotion ? 'instant' : 'smooth'});
+    let left = scroller.scrollLeft, top = scroller.scrollTop, pageOffset = 0;
+    if (scroller.scrollWidth > scroller.clientWidth) {
+      const gutter = week ? scroller.querySelector<HTMLElement>('.week-timezone')?.getBoundingClientRect().width ?? 0 : 0;
+      left += bounds.left - viewport.left - scroller.clientLeft - gutter - (scroller.clientWidth - gutter - bounds.width) / 2;
+      left = Math.max(0, Math.min(left, scroller.scrollWidth - scroller.clientWidth));
+    }
+    if (!week && page) {
+      const fullscreen = this.fullscreen()?.active(), viewportTop = viewport.top + scroller.clientTop;
+      const visibleTop = fullscreen
+        ? viewportTop + (scroller.querySelector('.weekday-heading')?.getBoundingClientRect().height ?? 0)
+        : scroller.closest('main')?.querySelector('.topbar')?.getBoundingClientRect().height ?? 0;
+      const visibleBottom = fullscreen ? viewportTop + scroller.clientHeight : page.innerHeight;
+      if (bounds.top < visibleTop || bounds.bottom > visibleBottom) {
+        const offset = bounds.top - visibleTop - Math.max(0, (visibleBottom - visibleTop - bounds.height) / 2);
+        if (fullscreen) top = Math.max(0, Math.min(top + offset, scroller.scrollHeight - scroller.clientHeight));
+        else pageOffset = offset;
+      }
+    }
+    if (left !== scroller.scrollLeft || top !== scroller.scrollTop) scroller.scrollTo({left, top, behavior});
+    if (pageOffset) page?.scrollBy({top: pageOffset, behavior});
   }
 
   rememberScroll(): void {
