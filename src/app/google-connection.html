@@ -21,7 +21,7 @@
   } @else {
     <button type="button" class="google-primary" [disabled]="busy() || unsaved() || !connections.canConnect()" (click)="connectAll()">{{ connectingAll() ? '等待全部授權…' : connections.renewalNeeded() ? '重新授權全部服務' : '一次授權全部服務' }}</button>
     <p>{{ connections.renewalNeeded() ? '部分 Google 授權已到期，重新授權後即可接續使用。' : '一次選擇同一帳號，授權 Calendar（讀取與移轉）、Gmail、Drive 備份與檔案瀏覽；下方仍可分別連線。' }}</p>
-    @if (drive.runtime().pending) {<p class="google-note">請先完成 Drive 等待上傳的資料，或在下方單獨重新連線 Drive。</p>}
+    @if (drive.runtime().pending) {<p class="google-note">Drive 有資料等待上傳，請使用原本的 Google 帳號授權。</p>}
   }
 </div>
 <div class="google-services">

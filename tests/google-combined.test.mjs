@@ -244,7 +244,7 @@ test('部分授權只連線同意的服務，Calendar 未授權寫入仍可讀�
   } finally {f.close();}
 });
 
-test('取消全部授權保留原有帳號與服務連線；Drive 待上傳時不啟動新授權', async () => {
+test('取消全部授權保留原有帳號與服務連線', async () => {
   const f = await fixture();
   try {
     const first = f.connection.connectAll(); await f.reply(); await first;
@@ -252,7 +252,6 @@ test('取消全部授權保留原有帳號與服務連線；Drive 待上傳時�
     const cancelled = f.connection.connectAll(); f.requests.at(-1).options.error_callback({type: 'popup_closed'}); await cancelled;
     assert.match(f.connection.error(), /已關閉/); assert.equal(f.values.get('orbit-workspaces-v2'), saved); assert.equal(f.values.get('gmail-preferences'), preferences);
     for (const auth of [f.auth, f.gmailAuth, f.driveAuth, f.fileAuth, f.writeAuth]) assert.equal(auth.connected(), true);
-    f.drive.runtime.set({pending: {version: 'queued'}}); await f.connection.connectAll(); assert.equal(f.requests.length, 2); assert.match(f.connection.error(), /等待上傳/);
   } finally {f.close();}
 });
 
@@ -339,6 +338,38 @@ test('頁首 G 入口直接啟動全部授權，避免重複點擊並回報結�
     await f.reply(); await renewing;
     assert.match(message, /已連線：Calendar、Gmail、Drive/);
     assert.equal(f.connections.renewalNeeded(), false); assert.equal(f.connections.allConnected(), true);
+  } finally {f.close();}
+});
+
+test('Drive 有待上傳版本時可用 G 或設定續接，帳號不符時保留原連線及佇列', async () => {
+  const f = await fixture();
+  try {
+    const first = f.connection.connectAll(); await f.reply(); await first;
+    const pending = {fileId: '', document: await createDriveDocument(await f.store.backupForExport('full'))};
+    f.drive.runtime.set({pending});
+    f.driveAuth.disconnect('Google 授權已到期，請重新連線。', 'expired');
+    assert.equal(f.connections.canConnect(), true);
+
+    const fromSettings = f.connection.connectAll();
+    assert.equal(f.requests.length, 2);
+    assert.equal(f.requests.at(-1).prompt.login_hint, 'account');
+    globalThis.fetch = async () => Response.json({sub: 'other-account', email: 'other@example.test'});
+    await f.reply(); await fromSettings;
+    assert.match(f.connections.error(), /帳號.*不同/);
+    assert.equal(f.store.drive().accountId, 'account');
+    assert.equal(f.auth.account().id, 'account');
+    assert.equal(f.driveAuth.expired(), true);
+    assert.equal(f.drive.runtime().pending, pending);
+
+    const fromHeader = f.button.renew();
+    assert.equal(f.requests.length, 3);
+    assert.equal(f.requests.at(-1).prompt.login_hint, 'account');
+    globalThis.fetch = async () => Response.json({sub: 'account', email: 'account@example.test'});
+    await f.reply(); await fromHeader;
+    assert.equal(f.connections.error(), '');
+    assert.equal(f.driveAuth.account().id, 'account');
+    assert.equal(f.connections.allConnected(), true);
+    assert.equal(f.drive.runtime().pending, pending);
   } finally {f.close();}
 });
 

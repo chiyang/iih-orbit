@@ -46,7 +46,7 @@ export class GoogleConnections implements OnDestroy {
   readonly renewalNeeded = computed(() => !!this.store.google().clientId && [this.calendar.auth, this.gmail.auth, this.drive.auth, this.writeAuth, this.files.auth].some(auth => auth.expired()));
   readonly authorizationNeeded = computed(() => this.renewalNeeded() || !!this.store.cloudResume());
   readonly renewalVisible = computed(() => this.authorizationNeeded() || this.connectingAll() || this.resuming());
-  readonly canConnect = computed(() => !!this.store.google().clientId && this.combined.ready() && this.drive.online() && !this.busy() && !this.cleanupError() && (!this.drive.runtime().pending || !!this.store.cloudResume()));
+  readonly canConnect = computed(() => !!this.store.google().clientId && this.combined.ready() && this.drive.online() && !this.busy() && !this.cleanupError());
   constructor() {
     effect(() => {const id = this.store.google().clientId; untracked(() => {if (id) void this.prepare();});});
     effect(() => {
@@ -73,15 +73,16 @@ export class GoogleConnections implements OnDestroy {
     return JSON.stringify([this.store.generation(), this.store.google().clientId, this.store.google().accountId, this.store.drive().accountId, this.gmail.preferences().accountId, this.files.context()]);
   }
   async connectAll(renewExisting = false): Promise<void> {
+    if (!this.canConnect()) return;
     const clientId = this.store.google().clientId, generation = this.store.generation();
-    if (this.busy() || !clientId || !this.combined.ready() || !this.drive.online()) return;
-    if (this.drive.runtime().pending && !this.store.cloudResume()) {this.error.set('請先完成 Drive 等待上傳的資料，再一次授權全部服務。'); return;}
     const configuration = this.accountConfiguration();
     const request = ++this.requestVersion;
     const targets = [this.calendar.auth, this.gmail.auth, this.drive.auth, this.writeAuth, this.files.auth];
-    const accounts = [this.store.google().accountId, this.gmail.preferences().accountId, this.store.drive().accountId, this.store.google().accountId, this.files.account().id];
+    const driveAccountId = this.store.drive().accountId;
+    const accounts = [this.store.google().accountId, this.gmail.preferences().accountId, driveAccountId, this.store.google().accountId, this.files.account().id];
     const knownAccounts = [...new Set(accounts.filter(Boolean))];
-    if (renewExisting && knownAccounts.length > 1) {this.error.set('目前各服務使用不同帳號，請在設定中分別重新授權，以保留各自的來源。'); return;}
+    const keepAccounts = renewExisting || !!this.drive.runtime().pending;
+    if (keepAccounts && knownAccounts.length > 1) {this.error.set('目前各服務使用不同帳號，請在設定中分別重新授權，以保留各自的來源。'); return;}
     const markers = new Map<GoogleAuth, string>();
     targets.forEach((auth, index) => {auth.useSession({clientId, generation, accountId: accounts[index]}); markers.set(auth, auth.authorizationMarker());});
     this.combined.useSession({clientId, generation, accountId: ''});
@@ -89,9 +90,10 @@ export class GoogleConnections implements OnDestroy {
     this.resumeChoices.set([]); this.resumeHeads = [];
     let resumeApproved = false;
     try {
-      const expectedAccountId = renewExisting ? knownAccounts[0] : undefined;
+      const expectedAccountId = keepAccounts ? knownAccounts[0] : undefined;
       const account = await this.combined.authorize(clientId, expectedAccountId ? {selectAccount: false, expectedAccountId, loginHint: expectedAccountId} : {});
       if (this.destroyed || request !== this.requestVersion || configuration !== this.accountConfiguration() || targets.some(auth => !auth.authorizationIsCurrent(markers.get(auth)!))) throw new Error('帳號或設定已變更，請重新授權。');
+      if (driveAccountId && account.id !== driveAccountId && this.drive.runtime().pending) throw new Error('Drive 有資料等待上傳，請使用原本的 Google 帳號重新授權。');
       const context = {clientId, generation, accountId: account.id};
       this.combined.useSession(context);
       const activate = (auth: GoogleAuth) => () => {

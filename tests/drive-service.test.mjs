@@ -1187,6 +1187,31 @@ test('重新授權既有集合立即同步，不等待修改延遲或手動雲�
   } finally {f.close(); t.mock.timers.reset();}
 });
 
+test('原帳號重新授權後立即上傳佇列中尚未完成的版本', async t => {
+  t.mock.timers.enable({apis: ['setTimeout']});
+  const f = await fixture();
+  try {
+    await f.service.start('full', [], 'sync'); await f.service.sync(); await settle();
+    await f.store.updateDrive({debounceSeconds: 60, pollMinutes: 0});
+    await f.store.saveTask({...f.store.tasks()[0], title: '授權到期前等待同步的修改'});
+    const save = f.api.save;
+    f.api.save = async () => {f.auth.disconnect(); throw new Error('模擬上傳時授權到期');};
+    assert.equal(await f.service.sync(), 'failed');
+    await settle();
+    const {fileId, document} = f.service.runtime().pending;
+    const count = f.documents.size;
+
+    f.api.save = save;
+    const sync = t.mock.method(f.service, 'sync', f.service.sync.bind(f.service));
+    f.auth.connected.set(true); f.auth.connectionVersion.update(value => value + 1);
+    assert.equal(await waitForSync(sync), 'complete');
+    assert.equal(f.service.runtime().pending, undefined);
+    assert.equal(f.documents.size, count + 1);
+    assert.equal(f.documents.get(fileId).cloud.versionId, document.cloud.versionId);
+    assert.equal(f.documents.get(fileId).data.workspaces[0].tasks[0].title, '授權到期前等待同步的修改');
+  } finally {f.close(); t.mock.timers.reset();}
+});
+
 test('授權仍顯示連線時換入新憑證，等本機儲存與目前作業完成後立即同步；暫停不啟動', async t => {
   t.mock.timers.enable({apis: ['setTimeout']});
   const f = await fixture();
